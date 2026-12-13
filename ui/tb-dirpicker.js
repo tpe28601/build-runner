@@ -1,4 +1,7 @@
-/* ui-kit 3.2.0 tb-dirpicker - shared folder/file picker dialog.
+/* ui-kit 4.0.0 tb-dirpicker - shared folder/file picker dialog.
+   4.0.0：「最近用過」。open({ recentKey }) 選取後自動記住，挑選器上方列出最近 5 個；
+          TbDirPicker.attachRecent(input, key) 在路徑欄位下方列出最近用過，點一下就填入；
+          TbDirPicker.remember(key, path)／TbDirPicker.recent(key) 讓工具自己存取。
    正本在 Dev-Toolbox/ui-kit，請勿直接修改工具內的複本（Sync-UiKit.ps1 分發）。
 
    以 Git Ref Manager 的資料夾瀏覽器為基準：上層／掃描此處 Git Repo／磁碟清單、
@@ -19,7 +22,48 @@
 (function () {
   'use strict';
 
-  var SCAN_DEPTH = 2, SCAN_LIMIT = 50;
+  var SCAN_DEPTH = 2, SCAN_LIMIT = 50, RECENT_MAX = 5;
+
+  function recent(key) {
+    if (!key) return [];
+    try { var v = JSON.parse(localStorage.getItem('tb.recent.' + key) || '[]'); return Array.isArray(v) ? v.filter(function (x) { return typeof x === 'string' && x; }) : []; }
+    catch (e) { return []; }
+  }
+  function remember(key, path) {
+    if (!key || !path) return;
+    var low = String(path).toLowerCase();
+    var list = [path].concat(recent(key).filter(function (x) { return x.toLowerCase() !== low; })).slice(0, RECENT_MAX);
+    try { localStorage.setItem('tb.recent.' + key, JSON.stringify(list)); } catch (e) { /* 無痕模式 */ }
+    document.dispatchEvent(new CustomEvent('tb-recent-change', { detail: { key: key } }));
+  }
+  function attachRecent(input, key, o) {
+    o = o || {};
+    if (typeof input === 'string') input = document.querySelector(input);
+    if (!input || !key) return null;
+    var box = document.createElement('div');
+    box.className = 'tb-recent';
+    var anchor = input.closest('.tb-input-row') || input;
+    anchor.insertAdjacentElement('afterend', box);
+    function render() {
+      var list = recent(key);
+      box.hidden = !list.length;
+      box.innerHTML = '<span class="tb-recent__label">最近用過</span>' + list.map(function (p, i) {
+        return '<button type="button" class="tb-recent__item" data-i="' + i + '" title="' + esc(p) + '"><bdi>' + esc(p) + '</bdi></button>';
+      }).join('');
+      box.querySelectorAll('.tb-recent__item').forEach(function (b) {
+        b.addEventListener('click', function () {
+          input.value = list[+b.getAttribute('data-i')];
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+          if (o.onPick) o.onPick(input.value);
+        });
+      });
+    }
+    input.addEventListener('change', function () { if (input.value.trim()) remember(key, input.value.trim()); });
+    document.addEventListener('tb-recent-change', function (e) { if (e.detail && e.detail.key === key) render(); });
+    render();
+    return { refresh: render };
+  }
   var current = null;   // 單例：同時只開一個挑選器
 
   function ic(name, size) {
@@ -48,6 +92,7 @@
       '    <button type="button" class="tb-btn tb-dp__scan">' + ic('search') + ' 掃描此處 Git Repo</button>' +
       '    <button type="button" class="tb-btn tb-dp__drives">' + ic('hard-drive') + ' 磁碟</button>' +
       '  </div>' +
+      '  <div class="tb-dp__recent" hidden></div>' +
       '  <div class="tb-dp__pathrow"><input type="text" class="tb-dp__path" spellcheck="false" aria-label="目前路徑"></div>' +
       '  <div class="tb-dp__list" tabindex="0"></div>' +
       '  <div class="tb-dp__foot">' +
@@ -97,7 +142,20 @@
     }
     document.addEventListener('keydown', onKey, true);
 
-    function select(path) { close(path); }
+    function select(path) { if (opt.recentKey) remember(opt.recentKey, path); close(path); }
+    (function () {
+      var box = ui.host.querySelector('.tb-dp__recent'), list = recent(opt.recentKey);
+      if (!list.length) return;
+      box.hidden = false;
+      box.innerHTML = '<span class="tb-recent__label">最近用過</span>' + list.map(function (p, i) {
+        return '<button type="button" class="tb-recent__item" data-i="' + i + '" title="' + esc(p) + '"><bdi>' + esc(p) + '</bdi></button>';
+      }).join('');
+      box.addEventListener('click', function (e) {
+        var b = e.target.closest('.tb-recent__item'); if (!b) return;
+        var p = list[+b.getAttribute('data-i')];
+        if (mode === 'file') select(p); else load(p);
+      });
+    })();
 
     function setPathInput(text) {
       ui.pathInput.value = text || '';
@@ -195,5 +253,5 @@
     return promise;
   }
 
-  window.TbDirPicker = { open: open, SCAN_DEPTH: SCAN_DEPTH, SCAN_LIMIT: SCAN_LIMIT };
+  window.TbDirPicker = { open: open, recent: recent, remember: remember, attachRecent: attachRecent, SCAN_DEPTH: SCAN_DEPTH, SCAN_LIMIT: SCAN_LIMIT };
 })();

@@ -758,10 +758,14 @@ class Api:
             specs = [checkout_spec(raw) for raw in batch]
             if any(not spec for spec in specs):
                 raise HttpError(400, "INVALID_CHECKOUT", "checkouts 每一筆都要有非空的 target。")
+        artifact_dest = body.get("artifactDest")
+        if artifact_dest in ("", None):
+            artifact_dest = None
         result, warnings = jobs.start_many(self.data, rows, name, preset,
                                            dry_run=preview,
                                            overrides=body.get("params"), checkouts=specs or None,
-                                           artifact_rule=artifact_rule)
+                                           artifact_rule=artifact_rule, tweaks=body.get("tweaks"),
+                                           artifact_dest=artifact_dest)
         return ok(result, 200 if preview else 201, warnings=warnings)
 
     def job_route(self, method, job_id, action, query, body):

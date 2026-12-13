@@ -2,9 +2,9 @@
 
 const pageHelp = {
   overview: ["總覽", [
-    "查看執行中、排隊中和最近完成的 Job。按「查看 Log」可追蹤輸出。",
-    "在「同時執行上限」調整可同時執行的 Job 數量。填 0 代表不限。",
-    "可從 Job 卡片停止、取消排隊或重新建置。重新建置會從原流程的第一步開始。",
+    "上方四格是執行中、排隊中、今天成功與今天失敗的數量，點一下到「紀錄」。",
+    "每張 Job 卡片和「最近結果」表格都會列出實際執行的指令（含這次加減的參數），▶ 是正在跑的那一步，右上角可複製。",
+    "在「同時執行上限」調整可同時執行的 Job 數量。填 0 代表不限。可從 Job 卡片停止、取消排隊或重新建置。",
   ]],
   workspaces: ["Workspace", [
     "輸入名稱與資料夾路徑，或按資料夾圖示瀏覽本機磁碟。",
@@ -12,30 +12,32 @@ const pageHelp = {
     "Workspace 卡片會顯示本機 Git 狀態。勾選 Workspace 後可前往 Build 選擇建置分支。",
   ]],
   build: ["Build", [
-    "選取一個或多個 Workspace，再選 Recipe。",
-    "有參數表時可搜尋旗標、套用 preset，或直接調整參數。右側會即時顯示指令。",
-    "開始前可先檢查衝突。同資料夾已有工作時，需明確勾選允許後才能執行。",
+    "照順序做：1 選哪一包（可多選）→ 2 怎麼建（Recipe，會自動帶入這一包上次用的）→ 3 需要時調整這一次。",
+    "「這次的調整」只用在這一次：按參數上的 × 這次不帶（變刪除線，再按一下加回來），可從參數表搜尋加參數，或直接在「額外參數」打字後按 Enter。",
+    "產出物可關掉，或填這次的目的地；不填就照規則。想固定下來，按「存回 Recipe」或「另存成新 Recipe」（參數表的勾選屬於 preset，不會寫進 Recipe）。",
+    "底部會即時顯示實際要跑的指令與衝突檢查。有需要確認的警告時，按鈕會變成「仍要開始」，再按一次才會開始。",
+    "Branch／Commit 切換預設關閉，要用請到 設定 › 執行與 Build 打開。",
   ]],
-  log: ["Log", [
-    "選取 Job 後會自動讀取新增輸出。關閉「追蹤最新輸出」可停在目前位置。要存檔時按「下載 .log」。",
-    "拖曳 Log 查看區右下角，可調整查看區高度。",
-    "搜尋關鍵字或選擇 error、fail、warning。使用上一筆／下一筆，或點判讀摘要跳到該行。",
-    "Job 選單旁的紅色方框可停止建置，循環箭頭可重新建置。停止或失敗後仍可重新建置。",
-    "Job 結束後可複製 AI 提示詞，或送到已設定的 OpenCode／自訂端點。先在設定頁啟用 AI 分析功能。",
-    "Log 範圍選「錯誤附近」時，可選擇錯誤行並調整前後行數。也可以選尾端、完整 Log 或自訂起訖行。用「預覽提示詞」確認帶入的內容。",
+  log: ["紀錄", [
+    "左邊是所有 Job，可搜尋或用上方標籤只看執行中、失敗或成功；右邊是選取 Job 的實際指令、Log 與 AI 分析。",
+    "執行中的 Job 約每 0.3 秒更新。錯誤是紅色、警告黃色、Building 藍色、完成綠色，每一步開頭有一條分隔列寫出那一步的指令。",
+    "搜尋關鍵字或點 error、fail、warning，再用上一筆／下一筆或點判讀摘要跳到該行。關閉「追蹤最新輸出」可停在目前位置。",
+    "上方按鈕可停止、重新建置或下載 .log。篩選日期、匯出與刪除在左上角的「歷史管理」。",
+    "Job 結束後可在「AI 分析」複製提示詞，或送到已設定的 OpenCode／自訂端點（先在設定頁啟用）。",
   ]],
-  history: ["歷史", [
+  history: ["歷史管理", [
     "可依 Workspace、結果及完成日期篩選紀錄。",
     "匯出 CSV 或 JSON 時，有勾選就匯出勾選項目，否則匯出目前篩選結果。",
     "刪除前會要求確認，會連同該 Job 的 log 一併移除（執行中的 Job 不能刪）。已儲存的分析回答也會一併刪除。",
   ]],
-  recipes: ["流程設定", [
+  recipes: ["流程", [
     "可查看內建的 Clean + Build、Clean + Build (-nou) 與 Clean + Build + Package，也可複製成自己的 Recipe，調整步驟、參數表或產出物規則。",
-    "在參數表匯入檔案並編輯互斥規則。Preset 可從 Build 頁另存。",
+    "在參數表匯入檔案並編輯互斥規則與 preset。平常的一次性調整在 Build 頁做就好。",
     "在產出物設定選取、排除、命名和 ZIP。手動執行前先預覽並確認。",
     "「匯出設定包」把勾選的 Recipe、參數表、preset 與產出物規則存成 .brpack.json；「匯入設定包」會先列出新增與名稱重複的項目，逐項選擇覆蓋、改名或略過後才寫入，覆蓋前自動備份。",
   ]],
   settings: ["設定", [
+    "執行與 Build：「Build 前切換 Branch／Commit」預設關閉，打開後 Build 頁會多一區可選目標或排佇列。",
     "歷史保留可依天數或筆數清理，0 不限制。",
     "可開啟瀏覽器通知、頁籤標題閃爍或提示音。桌面通知需要瀏覽器授權。",
     "AI 分析：開啟「啟用 AI 分析功能」後，選擇預設方式與提示詞範本。",
@@ -152,7 +154,7 @@ for (const format of ["csv", "json"]) listen($("history-" + format), "click", as
 
 listen($("history-delete"), "click", async () => {
   if (!checkedHistory.size) return;
-  if (!window.confirm("刪除 " + checkedHistory.size + " 筆歷史紀錄（連同 Job 目錄與 log）？")) return;
+  if (!await ask("刪除 " + checkedHistory.size + " 筆歷史紀錄（連同 Job 目錄與 log）？")) return;
   try {
     const { result, warnings } = await api("/history/delete", "POST", { ids: [...checkedHistory], confirm: true });
     checkedHistory.clear();
@@ -279,7 +281,7 @@ function applyAiVisibility() {
 
 listen($("retention-form"), "submit", async () => {
   const rules = { days: Number($("retention-days").value), count: Number($("retention-count").value) };
-  if ((rules.days || rules.count) && !window.confirm("套用保留規則並清理超出範圍的歷史紀錄？")) return;
+  if ((rules.days || rules.count) && !await ask("套用保留規則並清理超出範圍的歷史紀錄？")) return;
   await saveOperationSettings({ historyRetention: rules, confirm: true });
   announce("已儲存歷史保留規則。");
 });
@@ -525,7 +527,7 @@ async function monitorAnalysis(task) {
 listen($("ai-run"), "click", async () => {
   const id = log.id;
   const method = $("ai-method").value;
-  if (method !== "copy" && !window.confirm("將此 Job 的提示詞和相關 log 送往" + (method === "opencode" ? " OpenCode" : "自訂端點") + "？")) return;
+  if (method !== "copy" && !await ask("將此 Job 的提示詞和相關 log 送往" + (method === "opencode" ? " OpenCode" : "自訂端點") + "？")) return;
   let result;
   try {
     ({ result } = await api("/jobs/" + id + "/ai", "POST", { method, ...logScopePayload() }));
@@ -604,7 +606,7 @@ async function loadSchedules() {
         await loadSchedules();
       }));
       actions.append(button("刪除排程", async () => {
-        if (!window.confirm("刪除排程「" + schedule.name + "」？")) return;
+        if (!await ask("刪除排程「" + schedule.name + "」？")) return;
         await api("/schedules", "DELETE", { name: schedule.name, confirm: true });
         await loadSchedules();
       }));

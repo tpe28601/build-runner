@@ -89,7 +89,33 @@ def validate(record):
     return record
 
 
-def prepare(workspace, recipe, preset=None, *, table=None, overrides=None):
+def normalize_tweaks(raw):
+    """One-off argument edits for a single Build: {step index: (removed argv indexes, added args)}.
+
+    Indexes count the Recipe's enabled steps from 0 and the step's own argv
+    (argv[0], the executable, cannot be removed). Added args go after the
+    parameter-table args. Nothing is saved back to the Recipe."""
+    if raw in (None, [], {}):
+        return {}
+    if not isinstance(raw, list) or len(raw) > 32:
+        raise ToolError("INVALID_TWEAKS", "tweaks 必須是陣列（最多 32 筆）。")
+    result = {}
+    for item in raw:
+        if not isinstance(item, dict) or type(item.get("step")) is not int or item["step"] < 0:
+            raise ToolError("INVALID_TWEAKS", "tweaks 每一筆都要有 step（從 0 起算的步驟序號）。")
+        remove, add = item.get("remove", []), item.get("add", [])
+        if (not isinstance(remove, list) or len(remove) > 64
+                or any(type(index) is not int or index < 1 for index in remove)):
+            raise ToolError("INVALID_TWEAKS", "remove 必須是參數位置（1 起算）的陣列。")
+        if (not isinstance(add, list) or len(add) > 64
+                or any(not isinstance(arg, str) or not arg or len(arg) > 1024 or "\0" in arg for arg in add)):
+            raise ToolError("INVALID_TWEAKS", "add 必須是非空文字的陣列。")
+        removed, added = result.get(item["step"], (set(), []))
+        result[item["step"]] = (removed | set(remove), [*added, *add])
+    return result
+
+
+def prepare(workspace, recipe, preset=None, *, table=None, overrides=None, tweaks=None):
     root = Path(workspace["path"]).resolve()
     if not root.is_dir():
         raise ToolError("INVALID_WORKSPACE", f"Workspace 資料夾不存在：{root}")
@@ -105,6 +131,7 @@ def prepare(workspace, recipe, preset=None, *, table=None, overrides=None):
     steps = []
     values = {}
     used_table = False
+    tweaks = normalize_tweaks(tweaks)
     for index, step in enumerate(recipe["steps"], 1):
         if not isinstance(step, dict):
             raise ToolError("INVALID_RECIPE", f"第 {index} 個步驟格式錯誤。")
@@ -114,12 +141,17 @@ def prepare(workspace, recipe, preset=None, *, table=None, overrides=None):
         if (not isinstance(argv, list) or not argv
                 or any(not isinstance(arg, str) or "\0" in arg for arg in argv) or not argv[0]):
             raise ToolError("INVALID_RECIPE", f"第 {index} 個步驟必須提供非空的 argv 陣列。")
+        removed, added = tweaks.pop(len(steps), (set(), []))
+        if any(position >= len(argv) for position in removed):
+            raise ToolError("INVALID_TWEAKS", f"第 {index} 個步驟沒有這個參數位置。")
+        argv = [arg for position, arg in enumerate(argv) if position not in removed]
         if step.get("useParams") and table is not None:
             args, values = paramsets.resolve(table, preset if preset is not None else step.get("preset"), overrides)
             argv = [*argv, *args]
             used_table = True
         elif step.get("useParams") and step.get("preset"):
             raise ToolError("PARAMSET_REQUIRED", "使用預設參數時必須選擇參數表。")
+        argv = [*argv, *added]
         cwd = step.get("cwd", ".")
         if not isinstance(cwd, str):
             raise ToolError("INVALID_RECIPE", f"第 {index} 個步驟的工作資料夾（cwd）格式錯誤。")
@@ -140,6 +172,8 @@ def prepare(workspace, recipe, preset=None, *, table=None, overrides=None):
         })
     if not steps:
         raise ToolError("INVALID_RECIPE", "這個 Recipe 沒有啟用的步驟。")
+    if tweaks:
+        raise ToolError("INVALID_TWEAKS", "tweaks 指到不存在的步驟。")
     if not used_table and (preset is not None or overrides):
         raise ToolError("PARAMSET_REQUIRED", "這個 Recipe 沒有使用參數表的啟用步驟。")
     return {"workspacePath": str(root), "steps": steps, "env": env, "timeoutSec": timeout * 60, "params": values}

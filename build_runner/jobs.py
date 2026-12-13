@@ -207,8 +207,9 @@ def check_conflicts(data, path, common, *, rows=None):
     return warnings
 
 
-def job_plan(workspace, recipe, recipe_name, preset, table, overrides, artifact_rules, checkout=None, state=None):
-    plan = recipes.prepare(workspace, recipe, preset, table=table, overrides=overrides)
+def job_plan(workspace, recipe, recipe_name, preset, table, overrides, artifact_rules, checkout=None, state=None,
+             tweaks=None):
+    plan = recipes.prepare(workspace, recipe, preset, table=table, overrides=overrides, tweaks=tweaks)
     plan["artifactRules"] = artifact_rules
     if checkout:
         # The runner checks this target out (and refreshes submodules) right
@@ -223,6 +224,7 @@ def job_plan(workspace, recipe, recipe_name, preset, table, overrides, artifact_
         "recipe": recipe.get("name") or recipe_name,
         "artifactRule": artifact_rules["name"] if artifact_rules else None,
         "argvPreview": [step["argv"] for step in plan["steps"]],
+        "stepNames": [step["name"] for step in plan["steps"]],
         "branch": git["branch"],
         "commit": git["commit"],
         "gitCommonDir": git["gitCommonDir"],
@@ -254,13 +256,20 @@ def create_queued_job(data, preview, plan, *, pending=False, queued_at=None):
 
 
 def start_many(data, workspace_rows, recipe_name, preset=None, *, dry_run=False, overrides=None,
-               restrict_values=False, checkouts=None, artifact_rule=None):
+               restrict_values=False, checkouts=None, artifact_rule=None, tweaks=None, artifact_dest=None):
     recipe = recipes.get_recipe(data, recipe_name)
     uses_params = any(isinstance(step, dict) and step.get("enabled") is not False and step.get("useParams")
                       for step in recipe["steps"])
     table = paramsets.load(data, recipe["paramset"]) if uses_params and recipe.get("paramset") else None
     rule_name = recipe.get("artifacts") if artifact_rule is None else artifact_rule
     artifact_rules = artifacts.load(data, rule_name) if rule_name else None
+    if artifact_dest is not None:
+        # A one-off destination for this Build: every rule of the set writes there.
+        if not isinstance(artifact_dest, str) or not artifact_dest.strip() or "\0" in artifact_dest:
+            raise ToolError("INVALID_ARTIFACT_DEST", "產出物目的地必須是非空的路徑。")
+        if artifact_rules:
+            artifact_rules = {**artifact_rules,
+                              "rules": [{**rule, "dest": artifact_dest.strip()} for rule in artifact_rules["rules"]]}
     if overrides is not None and not isinstance(overrides, dict):
         raise ToolError("INVALID_PARAMS", "參數（params）必須是物件。")
     if restrict_values and table and overrides:
@@ -276,8 +285,15 @@ def start_many(data, workspace_rows, recipe_name, preset=None, *, dry_run=False,
     # batch would otherwise spawn ~90 git processes just for branch/commit).
     states = {row["id"]: workspaces.git_state(row["path"], include_dirty=False) for row in workspace_rows}
     plans = [job_plan(row, recipe, recipe_name, preset, table, overrides, artifact_rules, checkout,
-                      state=states[row["id"]])
+                      state=states[row["id"]], tweaks=tweaks)
              for checkout in (checkouts or [None]) for row in workspace_rows]
+    for preview, _ in plans:
+        # Keep this Build's one-off adjustments with the Job so the UI can say
+        # what differed from the saved Recipe.
+        if tweaks:
+            preview["tweaks"] = tweaks
+        if artifact_dest is not None and artifact_rules:
+            preview["artifactDest"] = artifact_dest.strip()
     if not dry_run and os.name != "nt":
         raise ToolError("WINDOWS_REQUIRED", "只能在 Windows 上執行 Job。", 5)
 
@@ -467,7 +483,7 @@ def restart(data, job_id):
                 raise ToolError("INVALID_WORKSPACE", "原 Job 的工作資料夾已不存在。")
             preview = {key: original.get(key) for key in (
                 "workspace", "workspaceId", "workspacePath", "recipe", "argvPreview",
-                "params", "checkoutTarget",
+                "stepNames", "params", "checkoutTarget", "tweaks", "artifactDest",
             )}
             if plan.get("shortPath"):
                 preview["shortPath"] = plan["shortPath"]

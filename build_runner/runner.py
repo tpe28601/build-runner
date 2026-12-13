@@ -264,6 +264,10 @@ def run(data, job_id):
 
     deadline = time.monotonic() + plan["timeoutSec"]
     env = {**os.environ, **{key.upper(): value for key, value in plan["env"].items()}}
+    # The step's output goes to build.log, not a console, so Python tools such as
+    # EDK II build.py would block-buffer it and the web log would jump every few
+    # seconds. Unbuffered output keeps the log live; a Recipe can still override it.
+    env.setdefault("PYTHONUNBUFFERED", "1")
     failure = None
     message = None
     contained = False
@@ -305,7 +309,8 @@ def run(data, job_id):
         startup.wShowWindow = subprocess.SW_HIDE
         with log_path.open("ab", buffering=0) as log:
             forwarder = EnterForwarder(log, log_path, folder / "enter.request", auto_skip=auto_skip)
-            for step in plan["steps"]:
+            total = len(plan["steps"])
+            for number, step in enumerate(plan["steps"], 1):
                 if alias is not None:
                     step = junctions.shorten_step(step, target, alias)
                 command, executable, step_env = recipes.launch_args(step, env)
@@ -313,6 +318,11 @@ def run(data, job_id):
                     row["step"] = step["name"]
                     row["argv"].append(step["argv"])
                     jobs.save(data, row)
+                    # Step header: the UI draws it as a separator and shows the
+                    # exact command line. The [Build Runner] prefix keeps prompt
+                    # detection (prompts.py) from mistaking it for step output.
+                    checkout_note(log, f"━━ 第 {number}／{total} 步 · {step['name']} ━━ "
+                                       + subprocess.list2cmdline(step["argv"]))
                     process = subprocess.Popen(
                         command, executable=executable, cwd=step["cwd"], env=step_env, shell=False,
                         stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,

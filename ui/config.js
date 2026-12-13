@@ -1,15 +1,12 @@
 "use strict";
 
 let configuration = { recipes: [], tables: [], artifacts: [] };
-let buildRecipeId = null;
-let buildOverrides = Object.create(null);
 let recipeDraft;
 let recipeTemplateCommand;
 let artifactDraft;
 let artifactPreview = null;
 let artifactDirty = false;
 const builtinBiosArtifactId = "@builtin:bios-rom-package";
-const useRecipeArtifactRule = "@recipe";
 
 async function loadConfiguration() {
   const [recipes, tables, artifacts] = await Promise.all(
@@ -54,281 +51,6 @@ function parameterNotes(notes) {
   node.append(list);
   return node;
 }
-
-function activeBuildRecipe() {
-  return recordById(configuration.recipes, $("recipe").value);
-}
-
-function activeBuildTable(recipe = activeBuildRecipe()) {
-  return recipe?.steps?.some((step) => step.enabled !== false && step.useParams)
-    ? recordById(configuration.tables, recipe.paramset) : null;
-}
-
-function effectiveValues(table, preset, overrides) {
-  const values = Object.create(null);
-  for (const param of table.params) values[param.key] = param.default ?? (param.type === "switch" ? false : "");
-  return Object.assign(values, preset ? table.presets?.[preset] : {}, overrides);
-}
-
-function selectedBuildPreset() {
-  return $("build-preset").value;
-}
-
-function fieldPreset(recipe) {
-  return selectedBuildPreset() || [...recipe.steps].reverse().find((step) => step.enabled !== false && step.useParams)?.preset || "";
-}
-
-function buildParameterPayload() {
-  if (!activeBuildTable()) return {};
-  const preset = selectedBuildPreset();
-  return { ...(preset ? { preset } : {}), params: { ...buildOverrides } };
-}
-
-function renderBuildArtifactRules(recipe, recipeChanged) {
-  const select = $("build-artifact-rule");
-  const selected = recipeChanged || !select.options.length ? useRecipeArtifactRule : select.value;
-  const rule = recordById(configuration.artifacts, recipe?.artifacts);
-  const label = rule?.name || (recipe?.artifacts ? recipe.artifacts + "（找不到）" : "不套用");
-  selectRecords(select.id, configuration.artifacts, "不套用產出物規則",
-    selected === useRecipeArtifactRule ? "" : selected, true);
-  select.prepend(new Option("依 Recipe 設定（" + label + "）", useRecipeArtifactRule));
-  select.value = selected;
-  select.disabled = $("save-build-recipe").disabled = !recipe;
-  renderBuildArtifactPreview(recipe);
-}
-
-function selectedBuildArtifactId(recipe) {
-  const selected = $("build-artifact-rule").value;
-  return selected === useRecipeArtifactRule ? recipe.artifacts || "" : selected;
-}
-
-function renderBuildArtifactPreview(recipe = activeBuildRecipe()) {
-  const preview = $("build-artifact-preview-rules");
-  preview.replaceChildren();
-  if (!recipe) {
-    preview.append(element("p", "tb-muted", "先選擇 Recipe。"));
-    return;
-  }
-  const id = selectedBuildArtifactId(recipe);
-  if (!id) {
-    preview.append(element("p", "tb-muted", "這次建置不套用產出物規則。"));
-    return;
-  }
-  const artifact = recordById(configuration.artifacts, id);
-  if (!artifact) {
-    preview.append(element("p", "preview-warning", "找不到產出物規則組「" + id + "」。"));
-    return;
-  }
-  preview.append(element("strong", "", artifact.name));
-  for (const rule of artifact.rules) {
-    const zip = rule.zip?.enabled;
-    const zipOnly = zip && rule.zip.only;
-    const action = zipOnly ? "只建立 ZIP（保留子目錄）" : zip ? "複製檔案並建立 ZIP" : "複製檔案";
-    const item = element("fieldset", "editor-item");
-    const fields = [
-      ["資料來源", rule.root === "repo" ? "Git repo 根目錄" : "Workspace 根目錄"],
-      ["檔名或 Glob", rule.select.join("\n")],
-      ["排除 Glob", rule.exclude?.join("\n")],
-      ["產出目的地", rule.dest],
-      ["改名範本", !zipOnly && rule.rename !== "{name}{ext}" ? rule.rename : ""],
-      ["ZIP 檔名", zip ? rule.zip.file : ""],
-    ];
-    const details = element("dl", "build-artifact-preview-fields");
-    for (const [label, value] of fields) {
-      if (!value) continue;
-      const field = element("dd");
-      field.append(element("code", "", value));
-      details.append(element("dt", "tb-muted", label), field);
-    }
-    item.append(element("legend", "", action), details);
-    preview.append(item);
-  }
-}
-
-function renderBuildParameters() {
-  const recipe = activeBuildRecipe();
-  const table = activeBuildTable(recipe);
-  const recipeChanged = buildRecipeId !== $("recipe").value;
-  if (recipeChanged) {
-    buildRecipeId = $("recipe").value;
-    buildOverrides = Object.create(null);
-    $("build-preset").value = "";
-    $("parameter-search").value = "";
-    buildChecked = "";
-  }
-  renderBuildArtifactRules(recipe, recipeChanged);
-  $("build-parameters").hidden = !table;
-  if (table) {
-    fillPresets($("build-preset"), table, "依 Recipe 設定", selectedBuildPreset());
-    $("build-parameter-notes").replaceChildren(...(table.notes?.length ? [parameterNotes(table.notes)] : []));
-    renderParameterGroups();
-  }
-  renderBuildPreview();
-}
-
-function renderParameterGroups() {
-  const recipe = activeBuildRecipe();
-  const table = activeBuildTable(recipe);
-  if (!table) return;
-  const values = effectiveValues(table, fieldPreset(recipe), buildOverrides);
-  const query = $("parameter-search").value.trim().toLowerCase();
-  const groups = new Map();
-  let visible = 0;
-  for (const param of table.params) {
-    if (query && !(param.flag + " " + param.desc).toLowerCase().includes(query)) continue;
-    visible++;
-    if (!groups.has(param.group)) {
-      const group = element("div", "parameter-group stack");
-      group.append(element("h3", "", param.group));
-      groups.set(param.group, group);
-    }
-    const label = element("label", param.type === "switch" ? "check parameter-switch" : "tb-field");
-    const name = element("code", "parameter-flag", param.flag);
-    let control;
-    if (param.type === "choice") {
-      control = element("select", "tb-select");
-      control.append(new Option("不使用", ""), ...param.choices.map((value) => new Option(value, value)));
-      control.value = values[param.key];
-    } else {
-      control = element("input", param.type === "value" ? "tb-input tb-input--mono" : "");
-      if (param.type === "switch") {
-        control.type = "checkbox";
-        control.checked = !!values[param.key];
-      } else {
-        control.value = values[param.key];
-        control.placeholder = param.placeholder || "";
-      }
-    }
-    const description = element("span", "tb-small tb-muted parameter-description", param.desc);
-    description.id = "parameter-description-" + visible;
-    control.setAttribute("aria-label", param.flag);
-    if (param.desc) control.setAttribute("aria-describedby", description.id);
-    if (param.type === "switch") {
-      const content = element("span", "parameter-copy");
-      content.append(name, description);
-      label.append(control, content);
-    } else {
-      label.append(name, control, description);
-    }
-    control.addEventListener("input", () => {
-      buildOverrides[param.key] = param.type === "switch" ? control.checked : control.value;
-      buildChecked = "";
-      renderBuildPreview();
-    });
-    groups.get(param.group).append(label);
-  }
-  $("parameter-count").textContent = "顯示 " + visible + " / " + table.params.length + " 項";
-  $("parameter-groups").replaceChildren(...(visible ? [...groups.values()] : [empty("沒有符合搜尋條件的參數。")]));
-}
-
-function renderBuildPreview() {
-  const recipe = activeBuildRecipe();
-  const preview = $("preview");
-  preview.replaceChildren();
-  $("preview-hint").textContent = recipe ? "修改參數會即時更新。開始前可檢查 Workspace 衝突。" : "先選擇 Recipe，這裡會顯示實際參數陣列。";
-  if (!recipe) return;
-  const table = activeBuildTable(recipe);
-  const conflicts = new Set();
-  if (!table && recipe.paramset && recipe.steps?.some((step) => step.enabled !== false && step.useParams)) {
-    conflicts.add("找不到這個 Recipe 的參數表。");
-  }
-  for (const [index, step] of (recipe.steps || []).entries()) {
-    if (step.enabled === false) continue;
-    const argv = [...(step.argv || [])];
-    if (table && step.useParams) {
-      const preset = selectedBuildPreset() || step.preset;
-      if (preset && !Object.hasOwn(table.presets || {}, preset)) conflicts.add("找不到 preset " + preset + "。");
-      const values = effectiveValues(table, preset, buildOverrides);
-      for (const group of table.conflicts || []) {
-        const selected = group.filter((key) => values[key]);
-        if (selected.length > 1) {
-          const flags = selected.map((key) => table.params.find((param) => param.key === key)?.flag || key);
-          conflicts.add("互斥參數 · " + flags.join(" / "));
-        }
-      }
-      for (const param of table.params) {
-        if (!values[param.key]) continue;
-        argv.push(param.flag);
-        if (param.type !== "switch") argv.push(values[param.key]);
-      }
-    }
-    preview.append(element("strong", "", step.name || "步驟 " + (index + 1)),
-      element("pre", "preview-command", JSON.stringify(argv)));
-  }
-  for (const conflict of conflicts) {
-    const warning = element("p", "preview-warning", conflict);
-    warning.dataset.error = "";
-    warning.setAttribute("role", "alert");
-    preview.prepend(warning);
-  }
-}
-
-$("recipe").addEventListener("change", renderBuildParameters);
-$("build-artifact-rule").addEventListener("change", () => {
-  buildChecked = "";
-  renderBuildPreview();
-  renderBuildArtifactPreview();
-});
-
-listen($("save-build-recipe"), "click", () => {
-  const source = activeBuildRecipe();
-  if (!source) return;
-  $("build-save-recipe-name").value = copyName(source, configuration.recipes);
-  $("build-save-recipe-error").hidden = true;
-  $("build-save-recipe").showModal();
-  $("build-save-recipe-name").select();
-});
-
-$("cancel-build-save-recipe").addEventListener("click", () => $("build-save-recipe").close());
-listen($("build-save-recipe-form"), "submit", async () => {
-  const source = activeBuildRecipe();
-  if (!source) return;
-  const artifacts = selectedBuildArtifactId(source);
-  const name = $("build-save-recipe-name").value.trim();
-  const notice = $("build-save-recipe-error");
-  try {
-    if (!name) throw new Error("請輸入新 Recipe 名稱。");
-    if (artifacts && !recordById(configuration.artifacts, artifacts)) throw new Error("選取的產出物規則已不存在。");
-    if (configuration.recipes.some((row) => row.id.toLowerCase() === name.toLowerCase())) {
-      throw new Error("已有同名 Recipe，請使用其他名稱。");
-    }
-    await api("/recipes", "POST", { ...defaultRecipe(name, source), artifacts });
-  } catch (error) {
-    notice.textContent = error.message;
-    notice.hidden = false;
-    return;
-  }
-  $("build-save-recipe").close();
-  await loadRecipes(name);
-  announce("已另存為新 Recipe「" + name + "」。");
-});
-
-$("parameter-search").addEventListener("input", renderParameterGroups);
-$("build-preset").addEventListener("change", () => {
-  buildOverrides = Object.create(null);
-  buildChecked = "";
-  renderParameterGroups();
-  renderBuildPreview();
-});
-
-listen($("save-preset"), "click", async () => {
-  const recipe = activeBuildRecipe();
-  const table = activeBuildTable(recipe);
-  if (!table) return;
-  const preset = window.prompt("Preset 名稱", selectedBuildPreset())?.trim();
-  if (!preset) return;
-  const confirm = Object.hasOwn(table.presets || {}, preset);
-  if (confirm && !window.confirm("覆寫 preset「" + preset + "」？")) return;
-  await api("/paramsets/presets", "POST", {
-    name: table.id, preset, values: effectiveValues(table, fieldPreset(recipe), buildOverrides), confirm,
-  });
-  await loadConfiguration();
-  fillPresets($("build-preset"), activeBuildTable(), "依 Recipe 設定", preset);
-  buildOverrides = Object.create(null);
-  buildChecked = "";
-  renderBuildParameters();
-  announce("已儲存 preset。");
-});
 
 function editorInput(title, value, update, options = {}) {
   const label = element("label", "tb-field");
@@ -518,7 +240,7 @@ listen($("add-step"), "click", () => {
   renderRecipeSteps();
 });
 listen($("remove-recipe"), "click", async () => {
-  if (!recipeDraft.id || !window.confirm("刪除 Recipe「" + recipeDraft.name + "」？")) return;
+  if (!recipeDraft.id || !await ask("刪除 Recipe「" + recipeDraft.name + "」？")) return;
   await api("/recipes", "DELETE", { name: recipeDraft.id, confirm: true });
   $("edit-recipe").value = "";
   await loadConfigurationEditor();
@@ -528,7 +250,7 @@ listen($("recipe-form"), "submit", async () => {
   const name = $("recipe-name").value.trim();
   const id = recipeDraft.id || name;
   const confirm = !!recordById(configuration.recipes, id);
-  if (confirm && !window.confirm("儲存變更並覆寫這份 Recipe？")) return;
+  if (confirm && !await ask("儲存變更並覆寫這份 Recipe？")) return;
   const steps = recipeDraft.steps.map(({ argvText, ...step }, index) => ({
     ...step, argv: parseJson(argvText, "步驟 " + (index + 1) + " 的參數陣列"),
     name: step.name?.trim() || "步驟 " + (index + 1), cwd: step.cwd?.trim() || ".",
@@ -567,7 +289,7 @@ function renderTableDetails() {
   for (const preset of Object.keys(table.presets || {})) {
     const row = element("div", "row");
     row.append(element("span", "tb-mono", preset), button("刪除 preset", async () => {
-      if (!window.confirm("刪除 preset「" + preset + "」？")) return;
+      if (!await ask("刪除 preset「" + preset + "」？")) return;
       await api("/paramsets/presets", "DELETE", { name: table.id, preset, confirm: true });
       await loadConfigurationEditor({ table: table.id });
       announce("已刪除 preset。");
@@ -670,7 +392,7 @@ listen($("import-parameters"), "submit", async (e) => {
   if (!file || file.size > 740 * 1024) throw new Error("Web 匯入支援 740 KiB 以內的檔案。較大的檔案請使用 CLI。");
   const name = $("import-name").value.trim();
   const confirm = configuration.tables.some((table) => table.id.toLowerCase() === name.toLowerCase());
-  if (confirm && !window.confirm("覆寫參數表「" + name + "」？")) return;
+  if (confirm && !await ask("覆寫參數表「" + name + "」？")) return;
   const form = e.currentTarget;
   const { result } = await api("/paramsets/import", "POST", {
     name, confirm, filename: file.name, command: $("import-command").value.trim(), content: await fileBase64(file),
@@ -841,7 +563,7 @@ listen($("add-artifact-rule"), "click", () => {
   renderArtifactRules();
 });
 listen($("remove-artifact"), "click", async () => {
-  if (!artifactDraft.id || !window.confirm("刪除產出物規則組「" + artifactDraft.name + "」？")) return;
+  if (!artifactDraft.id || !await ask("刪除產出物規則組「" + artifactDraft.name + "」？")) return;
   await api("/artifact-rules", "DELETE", { name: artifactDraft.id, confirm: true });
   await loadConfigurationEditor({ artifact: "" });
   announce("已刪除規則組。");
@@ -850,7 +572,7 @@ listen($("artifact-form"), "submit", async () => {
   const name = $("artifact-name").value.trim();
   const id = artifactDraft.id || name;
   const confirm = !!recordById(configuration.artifacts, id);
-  if (confirm && !window.confirm("儲存變更並覆寫這份產出物規則？")) return;
+  if (confirm && !await ask("儲存變更並覆寫這份產出物規則？")) return;
   const rules = artifactDraft.rules.map(({ sourceDir, selectText, excludeText, ...rule }) => ({
     ...rule, select: artifactSelectPatterns(sourceDir, selectText), exclude: lineValues(excludeText),
   }));
@@ -913,7 +635,7 @@ listen($("preview-artifact"), "click", async () => {
 });
 
 listen($("execute-artifact"), "click", async () => {
-  if (!artifactPreview || !window.confirm("依這份預覽複製並整理產出物？")) return;
+  if (!artifactPreview || !await ask("依這份預覽複製並整理產出物？")) return;
   $("execute-artifact").disabled = true;
   const previewId = artifactPreview;
   try {

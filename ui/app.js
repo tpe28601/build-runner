@@ -3,7 +3,10 @@
 const $ = (id) => document.getElementById(id);
 const nav = [...document.querySelectorAll(".nav a")];
 const filters = [...document.querySelectorAll("[data-kind]")];
-const pages = nav.map((link) => link.hash.slice(1));
+// 6 visible tabs; 歷史管理 lives under 紀錄 and 排程 under 流程 (own hash, parent tab lit).
+const pages = ["overview", "build", "log", "history", "workspaces", "recipes", "schedules", "settings"];
+const navParent = { history: "log", schedules: "recipes" };
+const LOG_POLL_MS = 300;    // live log refresh while a running Job is on screen
 const activeStates = new Set(["queued", "running"]);
 const LIVE_WINDOW = 5000;   // max recent lines kept in the log DOM
 const TAIL_LINES = 2000;    // first-screen lines for a finished job
@@ -19,7 +22,6 @@ let navigation = 0;
 let workspaces = [];
 let jobs = [];
 let jobsKey = "";
-let buildChecked = "";
 let worktreeRepo = "";
 let log = newLog("");
 
@@ -27,6 +29,15 @@ function newLog(id) {
   return { id, offset: 0, line: 1, partial: "", index: -1, total: 0, kind: "", highlighted: [],
     target: null, searchVersion: 0, jumpVersion: 0, lastScan: 0, dirty: true, final: false,
     reading: false, scanning: false, searching: 0, booting: true, promptSeen: false, tail: "", triageKey: "" };
+}
+
+// ui-kit 4.0 dialogs (tb-kit.js) instead of the browser's native confirm/prompt.
+function ask(message, danger = /刪除|移除|丟棄|強制|停止|清理|覆寫|覆蓋/.test(message)) {
+  return window.tbConfirm ? tbConfirm({ message, danger }) : Promise.resolve(window.confirm(message));
+}
+
+function askText(label, value = "") {
+  return window.tbPrompt ? tbPrompt({ title: label, label, value }) : Promise.resolve(window.prompt(label, value));
 }
 
 function element(tag, classes, text) {
@@ -266,7 +277,7 @@ async function controlJob(row, action) {
   const prompt = restarting
     ? (active ? "結束目前的 Job，並從第一步重新建置「" : "從第一步重新建置「") + row.workspace + "」？"
     : label + "「" + row.workspace + "」？";
-  if (!window.confirm(prompt)) return;
+  if (!await ask(prompt)) return;
   pendingJobActions.add(row.id);
   updateLogJobControls();
   try {
@@ -296,11 +307,68 @@ function jobActionButton(row, action, label, iconName, danger = false) {
   return control;
 }
 
+// ---------- 實際指令（總覽、紀錄共用） ----------
+// Job rows carry argvPreview (every planned step, after this Build's tweaks)
+// and argv (the steps that have started); the current step is the last started.
+function quoteArg(arg) {
+  return /^[^\s"]+$/.test(arg) ? arg : '"' + String(arg).replaceAll('"', '\\"') + '"';
+}
+
+function commandLine(argv) {
+  return (argv || []).map(quoteArg).join(" ");
+}
+
+function jobCommands(row) {
+  const planned = row.argvPreview?.length ? row.argvPreview : row.argv || [];
+  return planned.map((argv, index) => ({ name: row.stepNames?.[index] || "步驟 " + (index + 1), line: commandLine(argv) }));
+}
+
+function currentStepIndex(row) {
+  return row.state === "running" && row.argv?.length ? row.argv.length - 1 : -1;
+}
+
+function commandBlock(row, { copy = true } = {}) {
+  const steps = jobCommands(row);
+  const box = element("div", "br-cmds");
+  if (!steps.length) {
+    box.append(element("span", "tb-small tb-muted", "還沒有指令紀錄。"));
+    return box;
+  }
+  const current = currentStepIndex(row);
+  steps.forEach((step, index) => {
+    const line = element("div", "br-cmds__row" + (index === current ? " is-cur" : ""));
+    line.title = step.name;
+    line.append(element("span", "br-cmds__n", index + 1), element("code", "", step.line));
+    box.append(line);
+  });
+  if (copy) {
+    const copyButton = button("", async () => {
+      await navigator.clipboard.writeText(steps.map((step) => step.line).join("\n"));
+      announce("已複製指令。");
+    }, "tb-btn tb-btn--ghost tb-btn--icon tb-btn--sm br-cmds__copy");
+    copyButton.title = "複製指令";
+    copyButton.setAttribute("aria-label", "複製指令");
+    copyButton.innerHTML = TbIcons.svg("copy", { size: 14 });
+    box.append(copyButton);
+  }
+  return box;
+}
+
+function tweakSummary(row) {
+  const parts = [];
+  const removed = (row.tweaks || []).reduce((sum, item) => sum + (item.remove?.length || 0), 0);
+  const added = (row.tweaks || []).reduce((sum, item) => sum + (item.add?.length || 0), 0);
+  if (removed) parts.push("拿掉 " + removed + " 個參數");
+  if (added) parts.push("加了 " + added + " 個參數");
+  if (row.artifactDest) parts.push("產出物到 " + row.artifactDest);
+  return parts.length ? "這次調整：" + parts.join("、") : "";
+}
+
 function jobCard(row) {
-  const card = element("article", "tb-card tb-card--hover stack");
+  const card = element("article", "tb-card tb-card--hover stack br-jobcard");
   const head = element("div", "row");
-  head.append(element("h2", "job-title", row.workspace), badge(row.state));
-  const details = element("p", "tb-muted",
+  head.append(badge(row.state), element("h2", "job-title", row.workspace));
+  const details = element("p", "tb-muted tb-small",
     [row.recipe, row.checkoutTarget && ("目標 " + row.checkoutTarget), row.branch, row.commit].filter(Boolean).join(" · "));
   const step = element("p", "tb-small", row.step ? "步驟 · " + row.step : "等待排程");
   const foot = element("div", "row");
@@ -317,7 +385,9 @@ function jobCard(row) {
   }
   if (canRestartJob(row)) foot.append(jobActionButton(row, "restart", "重新建置", "refresh-cw"));
   foot.append(elapsed);
-  card.append(head, details);
+  card.append(head, details, commandBlock(row));
+  const tweak = tweakSummary(row);
+  if (tweak) card.append(element("p", "tb-small br-tweaknote", tweak));
   if (row.step || activeStates.has(row.state)) card.append(step);
   if (row.message) card.append(element("p", "tb-small tb-muted", row.message));
   if (row.historyError) card.append(element("p", "preview-warning", "歷史紀錄寫入失敗。"));
@@ -329,13 +399,80 @@ function jobCard(row) {
   return card;
 }
 
+function isToday(value) {
+  return value && new Date(value).toDateString() === new Date().toDateString();
+}
+
+function jobSeconds(row) {
+  return row.durationSec ?? (row.startedAt && row.endedAt ? (Date.parse(row.endedAt) - Date.parse(row.startedAt)) / 1000 : 0);
+}
+
+function renderRunPill() {
+  const running = jobs.filter((row) => row.state === "running").length;
+  const queued = jobs.filter((row) => row.state === "queued").length;
+  $("run-pill").hidden = !running && !queued;
+  $("run-pill-text").textContent = running + " 個執行中" + (queued ? " · " + queued + " 排隊" : "");
+}
+
+function recentTable(rows) {
+  const wrap = element("div", "tb-card br-pad0");
+  const scroll = element("div", "tb-table-wrap");
+  const table = element("table", "tb-table br-recent");
+  const header = table.createTHead().insertRow();
+  for (const title of ["Workspace", "實際指令", "結果", "耗時", "結束", ""]) {
+    const cell = element("th", "", title);
+    cell.scope = "col";
+    header.append(cell);
+  }
+  const body = table.createTBody();
+  for (const row of rows) {
+    const record = body.insertRow();
+    record.tabIndex = 0;
+    record.title = "查看 Log";
+    record.addEventListener("click", (event) => { if (!event.target.closest("button, a")) openLog(row.id); });
+    record.addEventListener("keydown", (event) => { if (event.key === "Enter") openLog(row.id); });
+    record.insertCell().append(element("b", "", row.workspace));
+    const command = record.insertCell();
+    command.className = "br-cmdcell";
+    command.append(element("span", "tb-small tb-muted", row.recipe + (tweakSummary(row) ? " · 有調整" : "")),
+                   element("code", "", jobCommands(row).map((step) => step.line).join("  →  ") || "—"));
+    command.lastChild.title = jobCommands(row).map((step) => step.line).join("\n");
+    record.insertCell().append(badge(row.state));
+    record.insertCell().textContent = duration(jobSeconds(row));
+    record.insertCell().textContent = timeLabel(row.endedAt);
+    const note = record.insertCell();
+    const files = row.artifacts?.length || 0;
+    if (row.state === "success" && files) note.append(element("span", "br-art", files + " 個產出物"));
+    else if (row.rootError?.text) note.append(element("span", "br-err", row.rootError.text));
+    else if (row.message) note.append(element("span", "tb-small tb-muted", row.message));
+  }
+  scroll.append(table);
+  wrap.append(scroll);
+  return wrap;
+}
+
 function renderOverview() {
   const active = jobs.filter((row) => activeStates.has(row.state));
-  $("running-count").textContent = active.filter((row) => row.state === "running").length;
-  $("queued-count").textContent = active.filter((row) => row.state === "queued").length;
+  const running = active.filter((row) => row.state === "running");
+  const queued = active.filter((row) => row.state === "queued");
+  $("running-count").textContent = running.length;
+  $("queued-count").textContent = queued.length;
+  $("running-sub").textContent = running.map((row) => row.workspace).join("、");
+  $("queued-sub").textContent = queued.map((row) => row.workspace + " · " + row.recipe).join("、");
+  const today = jobs.filter((row) => isToday(row.endedAt));
+  const ok = today.filter((row) => row.state === "success");
+  const failed = today.filter((row) => row.state === "failed");
+  $("today-ok").textContent = ok.length;
+  $("today-ok-sub").textContent = ok.length ? "平均 " + duration(ok.reduce((sum, row) => sum + jobSeconds(row), 0) / ok.length) : "";
+  $("today-fail").textContent = failed.length;
+  $("today-fail-card").classList.toggle("tb-metric--warn", failed.length > 0);
+  $("today-fail-sub").textContent = failed[0] ? failed[0].workspace + (failed[0].rootError?.text ? " · " + failed[0].rootError.text : "") : "";
+  $("overview-sub").textContent = active.length
+    ? running.length + " 個 Job 執行中" + (queued.length ? "，" + queued.length + " 個排隊。" : "。")
+    : "目前沒有執行中的 Job。";
   $("active-jobs").replaceChildren(...(active.length ? active.map((row) => jobCard(row)) : [empty("目前沒有執行中或排隊的 Job。")]));
-  const recent = jobs.filter((row) => !activeStates.has(row.state)).slice(0, 6);
-  $("recent-jobs").replaceChildren(...(recent.length ? recent.map((row) => jobCard(row)) : [empty("尚未有建置結果。")]));
+  const recent = jobs.filter((row) => !activeStates.has(row.state)).slice(0, 8);
+  $("recent-jobs").replaceChildren(recent.length ? recentTable(recent) : empty("尚未有建置結果。"));
   updateElapsed();
 }
 
@@ -345,8 +482,104 @@ function syncLogPicker() {
   for (const row of jobs) options.push(new Option(row.workspace + " · " + row.recipe + " · " + states[row.state], row.id));
   $("log-job").replaceChildren(...options);
   $("log-job").value = log.id;
+  if (!log.id && jobs.length) {
+    // Open the newest running Job, else the newest one, so 紀錄 is never blank.
+    const pick = jobs.find((row) => row.state === "running") || jobs[0];   // /api/jobs is newest first
+    chooseLog(pick.id);
+  }
   updateLogJobControls();
+  renderJobList();
+  renderJobHead();
 }
+
+// ---------- 紀錄：左側 Job 清單 ----------
+let jobChip = "";
+
+function jobMatches(row) {
+  if (jobChip === "active" && !activeStates.has(row.state)) return false;
+  if (jobChip && jobChip !== "active" && row.state !== jobChip) return false;
+  const query = $("job-search").value.trim().toLowerCase();
+  if (!query) return true;
+  const text = [row.workspace, row.recipe, row.branch, row.commit, ...jobCommands(row).map((step) => step.line)].join(" ");
+  return text.toLowerCase().includes(query);
+}
+
+function dayLabel(value) {
+  if (!value) return "排隊中";
+  const day = new Date(value);
+  const today = new Date();
+  const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
+  if (day.toDateString() === today.toDateString()) return "今天";
+  if (day.toDateString() === yesterday.toDateString()) return "昨天";
+  return day.toLocaleDateString("zh-TW");
+}
+
+function renderJobList() {
+  $("chip-active").textContent = jobs.filter((row) => activeStates.has(row.state)).length;
+  $("chip-failed").textContent = jobs.filter((row) => row.state === "failed").length;
+  const rows = jobs.filter(jobMatches);
+  const list = $("job-list");
+  const nodes = [];
+  let group = "";
+  for (const row of rows) {
+    const label = activeStates.has(row.state) ? "執行與排隊" : dayLabel(row.endedAt || row.queuedAt);
+    if (label !== group) {
+      group = label;
+      nodes.push(element("div", "br-jgroup", label));
+    }
+    const item = element("button", "br-jitem" + (row.id === log.id ? " is-active" : ""));
+    item.type = "button";
+    item.dataset.job = row.id;
+    const dot = element("span", "tb-dot tb-dot--" + ({ running: "busy", queued: "warn", success: "ok", failed: "danger" }[row.state] || "off"));
+    const right = element("span", "br-jitem__r");
+    if (row.state === "running" && row.startedAt) right.dataset.start = row.startedAt;
+    else right.textContent = row.endedAt ? new Date(row.endedAt).toLocaleTimeString("zh-TW", { hour12: false, hour: "2-digit", minute: "2-digit" }) : states[row.state];
+    const lines = jobCommands(row);
+    const current = currentStepIndex(row);
+    const sub = element("span", "br-jitem__s", (lines[current >= 0 ? current : lines.length - 1]?.line) || row.recipe);
+    item.append(dot, element("span", "br-jitem__t", row.workspace + " · " + row.recipe), right, sub);
+    item.addEventListener("click", () => { chooseLog(row.id); renderJobList(); pollLog().catch((error) => announce(error.message, true)); });
+    nodes.push(item);
+  }
+  list.replaceChildren(...(nodes.length ? nodes : [empty(jobs.length ? "沒有符合的 Job。" : "還沒有 Job。到 Build 頁開始第一個建置。")]));
+  updateElapsed();
+}
+
+function renderJobHead() {
+  const job = jobs.find((row) => row.id === log.id);
+  $("jd-title").textContent = job ? job.workspace + " · " + job.recipe : "選一個 Job";
+  $("jd-sub").textContent = job ? [
+    job.branch && job.branch + (job.commit ? " · " + job.commit : ""),
+    job.startedAt && "開始 " + timeLabel(job.startedAt),
+    job.endedAt && "耗時 " + duration(jobSeconds(job)),
+    tweakSummary(job),
+  ].filter(Boolean).join(" ・ ") : "";
+  const key = job ? JSON.stringify([job.id, job.state, job.argv?.length, job.argvPreview]) : "";
+  if ($("jd-cmds").dataset.key !== key) {
+    $("jd-cmds").dataset.key = key;
+    $("jd-cmds").replaceChildren(...(job ? [commandBlock(job)] : []));
+  }
+}
+
+listen($("job-search"), "input", renderJobList);
+for (const chip of document.querySelectorAll("[data-chip]")) {
+  chip.addEventListener("click", () => {
+    jobChip = chip.dataset.chip;
+    for (const other of document.querySelectorAll("[data-chip]")) other.setAttribute("aria-pressed", String(other === chip));
+    renderJobList();
+  });
+}
+
+// Log / AI 分析 sub-tabs on the right side of 紀錄.
+function showJobPane(name) {
+  for (const tab of document.querySelectorAll("[data-pane]")) {
+    const on = tab.dataset.pane === name;
+    tab.classList.toggle("is-active", on);
+    tab.setAttribute("aria-selected", String(on));
+    $(tab.dataset.pane).hidden = !on;
+  }
+}
+for (const tab of document.querySelectorAll("[data-pane]")) tab.addEventListener("click", () => showJobPane(tab.dataset.pane));
 
 async function syncJobs(force = false) {
   const { result } = await api("/jobs");
@@ -355,6 +588,7 @@ async function syncJobs(force = false) {
   if (key !== jobsKey || force) {
     jobs = result;
     jobsKey = key;
+    renderRunPill();
     if (page === "overview") renderOverview();
     if (page === "log") syncLogPicker();
   }
@@ -370,10 +604,9 @@ function workspaceChoice(row, prefix, classes = "check") {
   box.addEventListener("change", () => {
     if (box.checked) selected.add(row.id);
     else selected.delete(row.id);
-    buildChecked = "";
     if (page === "build") {
       renderBuildTargetOptions();
-      renderBuildPreview();
+      window.buildWorkspacesChanged?.();
     }
     if (page === "workspaces") $("workspace-build").disabled = !selected.size;
   });
@@ -408,6 +641,7 @@ async function loadWorkspaceDirty() {
       }
     }
     if (changed && page === "workspaces") renderWorkspaces();
+    if (changed && page === "build") renderBuildChoices();
   } catch {
     // The badges simply stay blank until the next refresh.
   } finally {
@@ -462,13 +696,13 @@ function workspaceCard(row) {
   actions.append(
     shortPath,
     button("改名", async () => {
-      const name = window.prompt("Workspace 名稱", row.name)?.trim();
+      const name = (await askText("Workspace 名稱", row.name))?.trim();
       if (!name || name === row.name) return;
       await api("/workspaces", "POST", { id: row.id, name });
       await refreshWorkspaces();
     }),
     button("移除", async () => {
-      if (!window.confirm("從 Build Runner 移除「" + row.name + "」的登錄？")) return;
+      if (!await ask("從 Build Runner 移除「" + row.name + "」的登錄？")) return;
       await api("/workspaces", "DELETE", { id: row.id, confirm: true });
       await refreshWorkspaces();
     }),
@@ -535,15 +769,6 @@ listen($("import-selected"), "click", async () => {
 
 listen($("workspace-build"), "click", () => { location.hash = "build"; });
 
-function renderBuildChoices() {
-  renderCheckoutOptions();
-  $("build-workspaces").replaceChildren(...(workspaces.length ? workspaces.map((row) =>
-    workspaceChoice(row, "build", "check build-workspace-card")) : [
-    empty("請先在 Workspace 分頁登錄資料夾。"),
-  ]));
-  renderBuildTargetOptions();
-}
-
 function renderBuildTargetOptions() {
   const list = $("build-target-list");
   const seen = new Set();
@@ -558,71 +783,6 @@ function renderBuildTargetOptions() {
     }
   }
 }
-
-async function loadRecipes(selectedRecipe) {
-  await loadConfiguration();
-  selectRecords("recipe", configuration.recipes, "請選擇 Recipe", selectedRecipe);
-  renderBuildParameters();
-}
-
-function buildInputs() {
-  const body = { workspaceIds: [...selected], recipe: $("recipe").value,
-    ...buildParameterPayload() };
-  const artifactRule = $("build-artifact-rule").value;
-  if (artifactRule !== useRecipeArtifactRule) body.artifactRule = artifactRule;
-  const opts = { submodule: $("build-submodule").checked, fetch: $("build-fetch").checked,
-                 force: $("build-force").checked };
-  if (buildQueue.length) {
-    // Ordered multi-target queue: array order is the build order per workspace.
-    body.checkouts = buildQueue.map((item) => ({ target: item.target, ...opts }));
-  } else {
-    const target = $("build-target").value.trim();
-    if (target) body.checkout = { target, ...opts };
-  }
-  if (!body.workspaceIds.length || !body.recipe) throw new Error("請選擇 Workspace 與 Recipe。");
-  return body;
-}
-
-async function checkBuild(body) {
-  $("preview").replaceChildren();
-  try {
-    const { result, warnings } = await api("/jobs/check", "POST", body);
-    $("preview-hint").textContent = warnings.length ? "請確認下列警告再開始 Build。" : "檢查完成，未發現衝突。";
-    const checkout = (body.checkouts && body.checkouts[0]) || body.checkout || null;
-    if (body.checkouts && body.checkouts.length > 1) {
-      $("preview").append(element("p", "tb-muted", "Build 佇列：" + body.checkouts.map((item) => item.target).join(" → ") +
-        "（每個 Workspace 依序建置）"));
-    }
-    for (const plan of result) {
-      $("preview").append(element("strong", "", plan.workspace));
-      if (plan.shortPath) $("preview").append(element("p", "tb-muted", "建置短路徑 · " + plan.shortPath));
-      if (plan.checkoutTarget) {
-        $("preview").append(element("p", "tb-muted", "Build 前會先 Checkout 到：" + plan.checkoutTarget +
-          (checkout && checkout.submodule ? "（並更新 Submodule）" : "") +
-          (checkout && checkout.force ? "（強制：未提交變更將被丟棄）" : "")));
-      }
-      for (const argv of plan.argvPreview) $("preview").append(element("pre", "preview-command", JSON.stringify(argv)));
-    }
-    for (const warning of warnings) {
-      const text = warning.code === "SHARED_GIT_DIR" ? "有 Workspaces 共用同一 Git repo。"
-        : warning.code === "QUEUE_SAME_WORKSPACE" ? "同一 Workspace 已有 Job 在執行或排隊，新 Job 會自動排在後面依序執行。"
-        : "有 Job 使用相同的資料夾。";
-      $("preview").append(element("p", "preview-warning", text));
-    }
-    buildChecked = JSON.stringify(body);
-    return warnings;
-  } catch (error) {
-    buildChecked = "";
-    $("preview-hint").textContent = "檢查未通過。";
-    const text = error.message;
-    const warning = element("p", "preview-warning", text);
-    warning.dataset.error = "";
-    $("preview").append(warning);
-    throw new Error(text);
-  }
-}
-
-listen($("check-build"), "click", () => checkBuild(buildInputs()));
 
 // ----- Build 佇列：勾選多個 branch／commit，可調順序後依序建置 -----
 let buildQueue = [];          // [{ target, label }] 使用者排列順序＝建置順序
@@ -664,6 +824,7 @@ function renderCheckoutOptions() {
   const hasTarget = buildQueue.length > 0 || $("build-target").value.trim() !== "";
   $("build-checkout-options").hidden = !hasTarget;
   if (!hasTarget) $("build-force").checked = false;
+  window.buildTargetsChanged?.();
 }
 
 function renderQueues() {
@@ -866,8 +1027,8 @@ listen($("commit-filter"), "input", renderBranchTable);
 listen($("commit-pick-clear"), "click", () => { buildQueue = []; renderQueues(); });
 listen($("commit-pick-close"), "click", () => $("commit-pick").close());
 // 勾「強制切樹」前必須確認：git switch -f 會丟棄未提交的追蹤檔案變更。
-listen($("build-force"), "change", () => {
-  if ($("build-force").checked && !window.confirm(
+listen($("build-force"), "change", async () => {
+  if ($("build-force").checked && !await ask(
       "強制切樹會以 git switch -f 切換，工作區中「未提交的追蹤檔案變更」將被丟棄且無法復原"
     + "（untracked 檔案保留）。\n"
     + "若選的是遠端分支且本機已有同名分支，本機分支會被重置到遠端最新（多出的本機 commit 可經 reflog 找回）。\n\n"
@@ -877,38 +1038,18 @@ listen($("build-force"), "change", () => {
 });
 // 手動修改 Build 目標代表改走單筆模式；確認後才清佇列，避免誤觸輸入就把排好的目標全丟。
 listen($("build-target"), "beforeinput", () => { targetOld = $("build-target").value; });
-listen($("build-target"), "input", () => {
+listen($("build-target"), "input", async () => {
   if (!buildQueue.length) {
     renderCheckoutOptions();
     return;
   }
-  if (!window.confirm("手動編輯 Build 目標會清空已排的 " + buildQueue.length + " 個佇列目標，繼續？")) {
+  if (!await ask("手動編輯 Build 目標會清空已排的 " + buildQueue.length + " 個佇列目標，繼續？")) {
     $("build-target").value = targetOld;
     return;
   }
   buildQueue = [];
   renderQueues();
 });
-listen($("build-form"), "submit", async () => {
-  const body = buildInputs();
-  if (JSON.stringify(body) !== buildChecked) {
-    const warnings = await checkBuild(body);
-    // QUEUE_SAME_WORKSPACE just means the new job lines up behind the active
-    // ones on the same folder; that is the point of the queue, so never block.
-    if (warnings.some((warning) => warning.code !== "QUEUE_SAME_WORKSPACE")) return;
-  }
-  const { result } = await api("/jobs", "POST", body);
-  $("build-target").value = "";
-  $("build-fetch").checked = false;
-  $("build-force").checked = false;
-  buildQueue = [];
-  renderQueues();
-  buildChecked = "";
-  await syncJobs();
-  openLog(result[0].id);
-  announce("已建立 " + result.length + " 個 Job。");
-});
-
 listen($("limit-form"), "submit", async () => {
   const { result } = await api("/settings", "POST", { maxConcurrentJobs: Number($("limit").value) });
   $("limit").value = result.maxConcurrentJobs;
@@ -986,6 +1127,7 @@ function chooseLog(id) {
   renderSearch(log, { total: 0, counts: {}, matches: [] });
   showLive();
   chooseAnalysisJob(id);
+  renderJobHead();
 }
 
 function showLive() {
@@ -996,10 +1138,26 @@ function showLive() {
   if ($("follow").checked) $("log-output").scrollTop = $("log-output").scrollHeight;
 }
 
+const LOG_RULES = [
+  [/^\[Build Runner\] ━━/, "step"],
+  [/\berror\b|\bfatal\b|- Failed -|\bfailed\b/i, "err"],
+  [/\bwarning\b/i, "warn"],
+  [/^- Done -|Build total time|\bsucceeded\b/i, "ok"],
+  [/^Building \.\.\.|^\[Build Runner\]|^Active Platform|^GenFv|^Processing meta-data/, "info"],
+];
+
+function lineClass(text) {
+  for (const [pattern, name] of LOG_RULES) if (pattern.test(text)) return " log-line--" + name;
+  return "";
+}
+
 function lineNode(number, text, prefix) {
-  const row = element("div", "log-line");
+  const kind = lineClass(text);
+  const row = element("div", "log-line" + kind);
   row.id = prefix + "-" + number;
-  row.append(element("span", "log-number", number), element("span", "log-text", text));
+  // Step headers read better without the tool's own marker prefix.
+  const shown = kind === " log-line--step" ? text.replace(/^\[Build Runner\] /, "") : text;
+  row.append(element("span", "log-number", number), element("span", "log-text", shown));
   return row;
 }
 
@@ -1241,17 +1399,40 @@ async function navigate() {
   page = pages.includes(hash) ? hash : "overview";
   const current = ++navigation;
   for (const name of pages) $(name).hidden = name !== page;
+  const lit = navParent[page] || page;
   for (const link of nav) {
-    if (link.hash === "#" + page) link.setAttribute("aria-current", "page");
+    const on = link.hash === "#" + lit;
+    link.classList.toggle("is-active", on);
+    if (on) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   }
+  // Page ids double as hashes, so the browser's anchor jump would scroll the
+  // whole frame (and the app bar) away; keep the frame still, reset the page.
+  document.scrollingElement.scrollTop = 0;
+  document.querySelector(".br-main").scrollTop = 0;
+  const settle = () => {
+    document.scrollingElement.scrollTop = 0;
+    if (current === navigation) document.querySelector(".br-main").scrollTop = 0;
+  };
+  requestAnimationFrame(settle);
+  setTimeout(settle, 60);
   try {
     if (page === "overview") await loadOverview();
     if (page === "workspaces") await refreshWorkspaces();
-    if (page === "build") await Promise.all([refreshWorkspaces(), loadRecipes()]);
-    if (page === "recipes") await loadConfigurationEditor();
+    if (page === "build") await loadBuildPage();
+    if (page === "recipes") {
+      await loadConfigurationEditor();
+      const tab = sessionStorage.getItem("br.configTab");
+      sessionStorage.removeItem("br.configTab");
+      if (tab) document.querySelector('[data-config="' + tab + '"]')?.click();
+    }
     if (page === "history") await loadHistory();
-    if (page === "settings") await loadSettingsPage();
+    if (page === "settings") {
+      await loadSettingsPage();
+      const target = sessionStorage.getItem("br.settingsGo");
+      sessionStorage.removeItem("br.settingsGo");
+      if (target) setTimeout(() => $(target)?.scrollIntoView({ block: "start", behavior: "smooth" }), 120);
+    }
     if (page === "schedules") await loadSchedulesPage();
     if (page === "log") {
       await syncJobs(true);
@@ -1265,10 +1446,21 @@ async function navigate() {
   }
 }
 
+async function fastLog() {
+  try {
+    const job = page === "log" && jobs.find((row) => row.id === log.id);
+    if (job && job.state === "running" && !document.hidden) await pollLog();
+  } catch {
+    // tick() reports errors; this loop only speeds up the live view.
+  } finally {
+    setTimeout(fastLog, LOG_POLL_MS);
+  }
+}
+
 async function tick() {
   try {
     if (page === "overview" || page === "log" || notificationsEnabled()) await syncJobs();
-    if (page === "overview") updateElapsed();
+    if (page === "overview" || page === "log") updateElapsed();
     if (page === "log") await pollLog();
   } catch (error) {
     announce(error.message, true);
@@ -1294,19 +1486,20 @@ themeButton.addEventListener("click", () => {
 renderThemeButton();
 
 async function pollServerState() {
-  const badge = $("server-state");
   let label = "伺服器未回應";
   let tone = "danger";
   try {
     const health = await api("/health");
     if (health.ok) {
       $("server-port").textContent = "本機服務 port " + health.port;
-      label = "連線正常";
+      $("server-svc").title = "背景服務 127.0.0.1:" + health.port;
+      if (health.version) $("app-ver").textContent = health.version;
+      label = "服務正常";
       tone = "ok";
     }
   } catch (_) { /* 下次輪詢重新連線 */ }
-  if (badge.textContent !== label) badge.textContent = label;
-  badge.className = "tb-badge tb-badge--" + tone;
+  if ($("server-state").textContent !== label) $("server-state").textContent = label;
+  $("server-dot").className = "tb-dot tb-dot--" + tone;
   setTimeout(pollServerState, 3000);
 }
 
@@ -1314,6 +1507,7 @@ window.addEventListener("hashchange", navigate);
 document.addEventListener("DOMContentLoaded", () => {
   initializeOperations();
   navigate();
-  if (!document.documentElement.dataset.embedded) pollServerState();
+  pollServerState();
   setTimeout(tick, 1000);
+  setTimeout(fastLog, LOG_POLL_MS);
 });
