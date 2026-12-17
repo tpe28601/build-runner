@@ -14,6 +14,13 @@ if "%~1"=="success" (
   echo - Done -
   exit /b 0
 )
+if "%~1"=="hidden-error" (
+  echo GenFv: ERROR 3000: Invalid
+  echo build.py...
+  echo  : error 7000: Failed to execute command
+  echo - Done -
+  exit /b 0
+)
 echo build.py : error 7000: command failed
 echo sample.c(12): error C2065: unknown identifier 1>&2
 echo NMAKE : fatal error U1077: command failed

@@ -3,11 +3,11 @@
   "kind": "tool",
   "id": "build-runner",
   "name": "Build Runner",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "本機建置、Recipe、Log、產出物與排程",
   "runtime": { "kind": "python", "min": "3.10" },
   "web": { "entry": "build_runner/web.py", "defaultPort": 8740, "health": "/api/health" },
   "cli": { "entry": "build_runner/cli.py", "menu": false, "json": true },
-  "uiKit": "4.0.0",
+  "uiKit": "4.0.1",
   "dataDir": "%LOCALAPPDATA%/DevToolbox/build-runner"
 }

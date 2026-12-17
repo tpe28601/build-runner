@@ -741,7 +741,7 @@ class Api:
         rows = [self.workspace_by_id(workspace_id) for workspace_id in ids]
         if preview:
             jobs.reconcile(self.data)
-        preset = string(body, "preset") if body.get("preset") is not None else None
+        preset = string(body, "preset") if body.get("preset") not in (None, "") else body.get("preset")
         artifact_rule = body.get("artifactRule")
         if artifact_rule not in (None, ""):
             artifact_rule = string(body, "artifactRule")

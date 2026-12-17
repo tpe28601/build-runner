@@ -2,15 +2,17 @@
 $script:ToolReleaseRepos = @{
     'agents-cfg-manager' = 'tpe28601/cfg-manager'
     'build-runner' = 'tpe28601/build-runner'
+    'code-flow' = 'tpe28601/code-flow'
     'git-ref-manager' = 'tpe28601/git-ref-manager'
     'key-manager' = 'tpe28601/key-manager'
+    'kvm-scope' = 'tpe28601/kvm-scope'
     'hlk-viewer' = 'tpe28601/hlk-viewer'
     'script-editor' = 'tpe28601/script-editor'
     'dev-toolbox' = 'tpe28601/Dev-Toolbox'
 }
 $script:MaxToolZipBytes = 100MB
 $script:MaxToolManifestBytes = 16KB
-$script:PortablePythonToolIds = @('build-runner', 'hlk-viewer', 'key-manager', 'script-editor')
+$script:PortablePythonToolIds = @('build-runner', 'code-flow', 'hlk-viewer', 'key-manager', 'kvm-scope', 'script-editor')
 
 function Get-ToolUpdateStore([string]$Root, [string]$DataRoot) {
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -144,6 +146,12 @@ function Resolve-ToolUpdateDir([string]$Store, [string]$Id, [string]$BundledVers
 }
 
 function Read-ToolReleaseManifest($Asset, [string]$Url) {
+    # Hub 會在背景先抓好較新版本的 manifest 放進 $script:ToolManifestCache，這裡直接用，不在主迴圈下載
+    if ($script:ToolManifestCache -and $script:ToolManifestCache.ContainsKey($Url)) {
+        $cached = $script:ToolManifestCache[$Url]
+        if ($cached -is [pscustomobject]) { return $cached }
+        return
+    }
     $size = [long]$Asset.size
     if ($size -le 0 -or $size -gt $script:MaxToolManifestBytes -or
         $Asset.digest -notmatch '^sha256:([0-9a-f]{64})$') { return }
@@ -164,6 +172,7 @@ function Read-ToolReleaseManifest($Asset, [string]$Url) {
 function Get-CompatibleToolPython([string]$Exe, [string]$Id, [string]$Dependencies, [string]$Abi) {
     if (-not $Exe -or -not (Test-Path -LiteralPath $Exe -PathType Leaf)) { return }
     $probe = 'import os, sys, ssl; assert sys.version_info >= (3, 11)'
+    if ($Id -eq 'code-flow') { $probe = 'import os, sys, sqlite3, ssl; assert sys.version_info >= (3, 10)' }
     if ($Dependencies) { $probe += '; sys.path.insert(0, os.environ[''TB_PROBE_DEPS''])' }
     if ($Abi) { $probe += '; import sysconfig; assert sys.implementation.cache_tag + ''-'' + sysconfig.get_platform() == os.environ[''TB_PROBE_ABI'']' }
     if ($Id -eq 'hlk-viewer') { $probe += '; import tkinter; tkinter.Tcl()' }
@@ -368,7 +377,8 @@ function Get-ToolRelease($Tool, [string]$HubVersion, [scriptblock]$LocalPython) 
     return (Select-ToolRelease $Tool $repo $HubVersion $releases -LocalPython $LocalPython)
 }
 
-function Get-ToolReleaseFile($Offer, [string]$Path, [int]$TimeoutMs = 120000) {
+# $Progress（可選，同步 hashtable）：下載時更新 received（已下載位元組），給 Hub 的安裝進度條用
+function Get-ToolReleaseFile($Offer, [string]$Path, [int]$TimeoutMs = 120000, $Progress = $null) {
     Add-Type -AssemblyName System.Net.Http
     $client = [Net.Http.HttpClient]::new()
     $timeout = [Threading.CancellationTokenSource]::new($TimeoutMs)
@@ -386,6 +396,7 @@ function Get-ToolReleaseFile($Offer, [string]$Path, [int]$TimeoutMs = 120000) {
                     $total += $count
                     if ($total -gt $Offer.size) { throw '下載檔案大小與 Release 不符。' }
                     $outputStream.Write($buffer, 0, $count)
+                    if ($Progress) { $Progress.received = $total }
                 }
             } finally { $outputStream.Dispose() }
         } finally { $response.Dispose() }
@@ -460,7 +471,7 @@ function Write-ActiveToolVersion([string]$ToolStore, [string]$Version, [string]$
     } else { [IO.File]::Move($pending, $pointer) }
 }
 
-function Install-ToolRelease([string]$Store, $Tool, $Offer, [scriptblock]$BeforeSwitch, [scriptblock]$AfterSwitch, [scriptblock]$Recover, [switch]$SharePython) {
+function Install-ToolRelease([string]$Store, $Tool, $Offer, [scriptblock]$BeforeSwitch, [scriptblock]$AfterSwitch, [scriptblock]$Recover, [switch]$SharePython, [switch]$Standalone) {
     $version = ConvertTo-ToolVersion $Offer.version
     if (-not $script:ToolReleaseRepos.ContainsKey($Tool.Id) -or -not $version -or $version -le (ConvertTo-ToolVersion $Tool.Version)) {
         throw '找不到可安裝的新版。'
@@ -479,7 +490,9 @@ function Install-ToolRelease([string]$Store, $Tool, $Offer, [scriptblock]$Before
         [void][IO.Directory]::CreateDirectory($stage)
         $zip = Join-Path $stage 'release.zip'
         $payload = Join-Path $stage 'payload'
-        Get-ToolReleaseFile $Offer $zip
+        # Hub 會先在背景下載並驗證（preparedZip），這裡只搬進暫存區；沒有時照舊直接下載
+        if ($Offer.preparedZip -and [IO.File]::Exists([string]$Offer.preparedZip)) { [IO.File]::Move([string]$Offer.preparedZip, $zip) }
+        else { Get-ToolReleaseFile $Offer $zip }
         if ((Get-Item -LiteralPath $zip).Length -ne $Offer.size -or (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $Offer.sha256) {
             throw '下載檔案大小或 SHA-256 與 Release 不符。'
         }
@@ -495,10 +508,11 @@ function Install-ToolRelease([string]$Store, $Tool, $Offer, [scriptblock]$Before
             $reference = $Offer.python
             if ((Split-Path -Leaf $Store) -eq 'updates') {
                 $prefix = [IO.Path]::GetFullPath($Store).TrimEnd('\') + '\'
-                if (-not $reference.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+                if ($reference.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+                    $reference = $reference.Substring($prefix.Length)
+                } elseif (-not ($Standalone -and $Tool.Id -eq 'code-flow')) {
                     throw '可攜版輕量套件需要此更新目錄內的共用 Python。'
                 }
-                $reference = $reference.Substring($prefix.Length)
             }
             [IO.File]::WriteAllText((Join-Path $payload '.hub-python'), $reference)
         } elseif ($Tool.Id -in $script:PortablePythonToolIds -and

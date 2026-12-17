@@ -42,6 +42,16 @@ class TweakTests(unittest.TestCase):
         result = self.argv([{"step": 1, "add": ["-x"]}], overrides={"r": False, "tpm": True})
         self.assertEqual(result[1], ["python", "build.py", "-p", "Pkg.dsc", "-label", "nightly", "-tpm", "-x"])
 
+    def test_empty_preset_means_table_defaults(self):
+        table = {**TABLE, "presets": {"with-tpm": {"tpm": True}}}
+        self.recipe["steps"][2]["preset"] = "with-tpm"
+
+        def last(preset):
+            return recipes.prepare(self.workspace, self.recipe, preset, table=table)["steps"][1]["argv"][6:]
+        self.assertEqual(last(None), ["-r", "-tpm"])
+        self.assertEqual(last(""), ["-r"])
+        self.assertEqual(last("with-tpm"), ["-r", "-tpm"])
+
     def test_executable_and_unknown_positions_are_rejected(self):
         for tweaks in ([{"step": 0, "remove": [0]}], [{"step": 0, "remove": [9]}], [{"step": 5, "add": ["-x"]}],
                        [{"step": 0, "add": [""]}], [{"step": "0"}], {"step": 0}):

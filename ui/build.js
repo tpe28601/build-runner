@@ -14,6 +14,7 @@ const build = {
   removed: new Set(),     // "stepIndex|argvPosition" of Recipe arguments left out this time
   paramOff: new Set(),    // parameter-table keys switched off this time
   paramOn: {},            // parameter-table key → value switched on this time
+  preset: null,           // null = each step's own preset, "" = table defaults, otherwise a preset name
   added: {},              // stepIndex → extra arguments typed in
   artOn: true,
   artRule: "",
@@ -67,6 +68,8 @@ function paramOverrides() {
   return overrides;
 }
 
+const stepPreset = (step) => build.preset ?? (step.preset || "");
+
 function paramValues(table, preset, overrides = {}) {
   const values = Object.create(null);
   for (const param of table.params) values[param.key] = param.default ?? (param.type === "switch" ? false : "");
@@ -100,7 +103,7 @@ function plannedSteps() {
   return enabledSteps(recipe).map((step, index) => {
     const literal = (step.argv || []).filter((_, position) => position === 0 || !build.removed.has(index + "|" + position));
     let params = [];
-    if (step.useParams && table) params = paramArgs(table, paramValues(table, step.preset, overrides));
+    if (step.useParams && table) params = paramArgs(table, paramValues(table, stepPreset(step), overrides));
     return { name: step.name || "步驟 " + (index + 1), argv: [...literal, ...params, ...(build.added[index] || [])] };
   });
 }
@@ -113,6 +116,7 @@ function tweakCount() {
     count += argGroups(step.argv || []).filter((positions) => positions.every((position) => build.removed.has(index + "|" + position))).length;
     count += argGroups(["", ...(build.added[index] || [])]).length;
   });
+  if (build.preset !== null) count += 1;
   if (recipe && artifactChanged(recipe)) count += 1;
   if (build.artOn && build.artDest.trim()) count += 1;
   return count;
@@ -127,6 +131,7 @@ function resetTweaks() {
   build.removed = new Set();
   build.paramOff = new Set();
   build.paramOn = {};
+  build.preset = null;
   build.added = {};
   const recipe = buildRecipe();
   build.artRule = recipe?.artifacts || "";
@@ -223,6 +228,19 @@ function renderRecipes() {
   }));
 }
 
+function renderPreset() {
+  const table = buildTable();
+  $("preset-field").hidden = !table;
+  if (!table) return;
+  const own = [...new Set(enabledSteps().filter((step) => step.useParams).map((step) => step.preset || ""))];
+  const ownText = own.length > 1 ? "各步驟不同" : own[0] || "參數預設值";
+  const select = $("build-preset");
+  select.replaceChildren(new Option("照 Recipe（" + ownText + "）", "recipe"),
+    ...(own.some(Boolean) ? [new Option("不用 preset（參數預設值）", "none")] : []),
+    ...Object.keys(table.presets || {}).map((name) => new Option(name, "preset:" + name)));
+  select.value = build.preset === null ? "recipe" : build.preset ? "preset:" + build.preset : "none";
+}
+
 // ----- 3. 這次的調整 -----
 function chip(text, { off = false, add = false, title = "", onClick }) {
   const node = element("button", "br-arg" + (off ? " is-off" : "") + (add ? " is-add" : ""));
@@ -276,8 +294,8 @@ function renderArgSteps() {
       count++;
     }
     if (step.useParams && table) {
-      const base = paramValues(table, step.preset);
-      const now = paramValues(table, step.preset, overrides);
+      const base = paramValues(table, stepPreset(step));
+      const now = paramValues(table, stepPreset(step), overrides);
       for (const param of table.params) {
         const label = param.flag + (param.type === "switch" ? "" : " " + (now[param.key] || base[param.key]));
         if (base[param.key] && !Object.hasOwn(build.paramOn, param.key)) {
@@ -332,7 +350,7 @@ function renderSuggestions() {
   }
   const overrides = paramOverrides();
   const steps = enabledSteps().filter((step) => step.useParams);
-  const isOn = (key) => steps.some((step) => paramValues(table, step.preset, overrides)[key]);
+  const isOn = (key) => steps.some((step) => paramValues(table, stepPreset(step), overrides)[key]);
   const matches = table.params.filter((param) => !isOn(param.key) &&
     (param.flag + " " + (param.desc || "") + " " + (param.group || "")).toLowerCase().includes(query)).slice(0, 8);
   box.replaceChildren(...(matches.length ? matches.map((param) => {
@@ -382,6 +400,7 @@ function renderArtifacts() {
 }
 
 function renderTweak() {
+  renderPreset();
   const recipe = buildRecipe();
   const count = tweakCount();
   $("tweak-badge").hidden = !count;
@@ -410,6 +429,7 @@ function buildBody() {
   if (buildTable(recipe)) {
     const overrides = paramOverrides();
     if (Object.keys(overrides).length) body.params = overrides;
+    if (build.preset !== null) body.preset = build.preset;
   }
   const tweaks = [];
   enabledSteps(recipe).forEach((_, index) => {
@@ -616,9 +636,78 @@ listen($("reset-tweak"), "click", () => {
   renderBuildPage();
 });
 
-// 存回 Recipe／另存成新 Recipe：Recipe 自己的參數刪減與額外參數寫進步驟 argv；
-// 參數表的勾選屬於 preset，不寫進 Recipe（流程 › 參數表可另存 preset）。
-function recipeWithTweaks(recipe) {
+$("build-preset").addEventListener("change", () => {
+  const value = $("build-preset").value;
+  build.preset = value === "recipe" ? null : value === "none" ? "" : value.slice("preset:".length);
+  // A preset is a whole set of values, so earlier single changes do not carry over.
+  build.paramOff = new Set();
+  build.paramOn = {};
+  renderBuildPage();
+});
+
+const paramsChanged = () => build.paramOff.size > 0 || Object.keys(build.paramOn).length > 0;
+const presetValues = (table, preset) => ({ ...(preset ? table.presets?.[preset] : {}), ...paramOverrides() });
+
+function freePreset(table, name) {
+  let result = name;
+  for (let index = 2; Object.hasOwn(table.presets || {}, result); index++) result = name + " " + index;
+  return result;
+}
+
+listen($("save-preset"), "click", async () => {
+  const table = buildTable();
+  const step = enabledSteps().find((item) => item.useParams);
+  if (!table || !step) return;
+  const base = stepPreset(step);
+  const name = (await askText("Preset 名稱", freePreset(table, base || buildRecipe().name)))?.trim();
+  if (!name) return;
+  const exists = Object.hasOwn(table.presets || {}, name);
+  if (exists && !await ask("覆寫 preset「" + name + "」？使用它的 Recipe 都會跟著改。", false)) return;
+  await api("/paramsets/presets", "POST", { name: table.id, preset: name, values: presetValues(table, base), confirm: exists });
+  await loadConfiguration();
+  build.preset = name;
+  build.paramOff = new Set();
+  build.paramOn = {};
+  renderBuildPage();
+  announce("已存成 preset「" + name + "」。");
+});
+
+// 存回 Recipe／另存成新 Recipe：參數刪減與額外參數寫進步驟 argv。參數表的改動
+// 存成 preset，再讓步驟指向它，因為 Recipe 的步驟只記得 preset 名稱。
+function takeExtraArgs() {
+  const args = splitArgs($("extra-args").value);
+  if (!args.length) return;
+  const step = Number($("arg-target").value || 0);
+  build.added[step] = [...(build.added[step] || []), ...args];
+  $("extra-args").value = "";
+}
+
+function planPresets(recipe, recipeName) {
+  const table = buildTable(recipe);
+  const names = new Map();   // preset the steps use now → preset they use once saved
+  const writes = [];
+  if (!table) return { table, names, writes };
+  const taken = { presets: { ...table.presets } };
+  for (const step of enabledSteps(recipe)) {
+    const base = stepPreset(step);
+    if (!step.useParams || names.has(base)) continue;
+    if (!paramsChanged()) {
+      names.set(base, base);
+      continue;
+    }
+    // Saving back may refresh the Recipe's own preset, never one that another Recipe uses.
+    const own = recipe.id && base === recipeName && !writes.length && Object.hasOwn(taken.presets, base) &&
+      !configuration.recipes.some((row) => row.id !== recipe.id && row.paramset === recipe.paramset &&
+        row.steps.some((item) => item.preset === base));
+    const name = own ? base : freePreset(taken, recipeName);
+    taken.presets[name] = {};
+    names.set(base, name);
+    writes.push({ name, values: presetValues(table, base), overwrite: own });
+  }
+  return { table, names, writes };
+}
+
+function recipeWithTweaks(recipe, names) {
   const steps = [];
   let enabled = 0;
   for (const step of recipe.steps) {
@@ -628,25 +717,48 @@ function recipeWithTweaks(recipe) {
     }
     const index = enabled++;
     const argv = (step.argv || []).filter((_, position) => position === 0 || !build.removed.has(index + "|" + position));
-    steps.push({ ...step, argv: [...argv, ...(build.added[index] || [])] });
+    const next = { ...step, argv: [...argv, ...(build.added[index] || [])] };
+    if (step.useParams && names.size) next.preset = names.get(stepPreset(step)) || undefined;
+    steps.push(next);
   }
   const artifacts = build.artOn ? build.artRule : "";
   return { name: recipe.name, steps, paramset: recipe.paramset, artifacts, env: recipe.env || {}, timeoutMin: recipe.timeoutMin ?? 180 };
 }
 
-function savingNotes() {
+async function writeRecipe(plan, body) {
+  const created = [];
+  try {
+    for (const row of plan.writes) {
+      await api("/paramsets/presets", "POST", { name: plan.table.id, preset: row.name, values: row.values, confirm: row.overwrite });
+      if (!row.overwrite) created.push(row.name);
+    }
+    await api("/recipes", "POST", body);
+  } catch (error) {
+    for (const preset of created) {
+      await api("/paramsets/presets", "DELETE", { name: plan.table.id, preset, confirm: true }).catch(() => {});
+    }
+    throw error;
+  }
+}
+
+function savingNotes(plan) {
   const notes = [];
-  if (build.paramOff.size || Object.keys(build.paramOn).length) notes.push("參數表的勾選不會存進 Recipe（要固定下來，請到 流程 › 參數表 另存 preset）。");
-  if (build.artDest.trim()) notes.push("本次產出物目的地只用在這一次，不會寫進規則。");
+  if (plan.writes.length) notes.push("參數表的改動會存成 preset「" + plan.writes.map((row) => row.name).join("」「") + "」。");
+  if (build.artOn && build.artDest.trim()) notes.push("本次產出物目的地只用在這一次，不會寫進規則。");
   return notes;
 }
 
 listen($("save-back"), "click", async () => {
   const recipe = buildRecipe();
   if (!recipe || recipe.builtIn) return;
-  const notes = savingNotes();
-  if (!await ask("把這次對參數與產出物規則的改動寫回 Recipe「" + recipe.name + "」？" + (notes.length ? "\n" + notes.join("\n") : ""), false)) return;
-  await api("/recipes", "POST", { id: recipe.id, ...recipeWithTweaks(recipe), confirm: true });
+  takeExtraArgs();
+  const plan = planPresets(recipe, recipe.name);
+  const notes = savingNotes(plan);
+  if (!await ask("把這次對參數與產出物規則的改動寫回 Recipe「" + recipe.name + "」？" + (notes.length ? "\n" + notes.join("\n") : ""), false)) {
+    renderBuildPage();
+    return;
+  }
+  await writeRecipe(plan, { id: recipe.id, ...recipeWithTweaks(recipe, plan.names), confirm: true });
   await loadConfiguration();
   resetTweaks();
   renderBuildPage();
@@ -656,19 +768,22 @@ listen($("save-back"), "click", async () => {
 listen($("save-new"), "click", async () => {
   const recipe = buildRecipe();
   if (!recipe) return;
+  takeExtraArgs();
+  renderBuildPage();
   const name = (await askText("新 Recipe 名稱", copyName(recipe, configuration.recipes)))?.trim();
   if (!name) return;
   if (configuration.recipes.some((row) => row.id.toLowerCase() === name.toLowerCase() || row.name.toLowerCase() === name.toLowerCase())) {
     throw new Error("已有同名 Recipe，請換一個名稱。");
   }
-  await api("/recipes", "POST", { ...recipeWithTweaks(recipe), name });
+  const plan = planPresets({ ...recipe, id: "" }, name);
+  const notes = savingNotes(plan);
+  await writeRecipe(plan, { ...recipeWithTweaks(recipe, plan.names), name });
   await loadConfiguration();
   const created = configuration.recipes.find((row) => row.name === name);
   build.recipeId = created?.id || name;
   resetTweaks();
   renderBuildPage();
-  const notes = savingNotes();
-  announce("已另存為新 Recipe「" + name + "」。" + (notes[0] ? " " + notes[0] : ""));
+  announce("已另存為新 Recipe「" + name + "」。" + notes.join(""));
 });
 
 // ----- 設定：Build 前切換 Branch／Commit -----

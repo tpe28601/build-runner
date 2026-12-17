@@ -166,6 +166,8 @@ CASCADE = re.compile(r"\b(?:NMAKE\b.*\bU1077|error\s+7000)\b", re.I)
 WARNING = re.compile(r"\bwarning\b(?:\s+[A-Z]+\d+\b|\s*:)", re.I)
 FAIL = re.compile(r"\b(?:failed|failure|fail)\b", re.I)
 PRIMARY = {"compile", "msvc", "link"}
+BUILD_KINDS = PRIMARY | {"build", "make"}
+TOOL_ERROR = re.compile(r":\s*(?:fatal )?error\b", re.I)
 ERROR_HINT = re.compile(r"error|fatal|undefined|unresolved|traceback|\*\*\*", re.I)
 
 
@@ -253,6 +255,20 @@ def _search_page(path, q, kind, index, limit):
                 matches.append({"line": number, "text": line[:2000]})
             total += 1
     return {"counts": counts, "total": total, "matches": matches}
+
+
+def build_error(report):
+    """The finding that proves a build failed even though its script returned 0, or None.
+
+    Only errors in a build tool's own format count. A bare "ERROR:" or a traceback may come
+    from a helper script in a build that did finish, so those stay in the report only.
+    """
+    for error in (*report["errors"], *report["cascadeErrors"]):
+        if error["kind"] in BUILD_KINDS or (error["kind"] == "tool" and TOOL_ERROR.search(error["text"])):
+            return error
+    if report["result"] == "failed":
+        return {"line": report["lineCount"], "kind": "result", "location": None, "text": "- Failed -", "count": 1}
+    return None
 
 
 def triage(path):

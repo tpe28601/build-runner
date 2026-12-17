@@ -41,8 +41,12 @@ if ($Action -eq 'Resolve') {
 
 $activeManifest = [IO.File]::ReadAllText((Join-Path $active 'tool.json')) | ConvertFrom-Json
 $tool = @{ Id = $manifest.id; Version = $activeManifest.version; Dir = $active }
+$localPython = $null
+if ($tool.Id -eq 'code-flow' -and -not [IO.File]::Exists((Join-Path $active 'runtime\python\python.exe'))) {
+    $localPython = { param($id) Resolve-StandaloneToolPython $active $id }
+}
 if ($Action -eq 'Check') {
-    $offer = Get-ToolRelease $tool ''
+    $offer = Get-ToolRelease $tool '' -LocalPython $localPython
     $update = if ($offer) { @{ version = $offer.version } }
     ConvertTo-Json -InputObject @{ ok = $true; update = $update } -Compress
     return
@@ -51,7 +55,7 @@ if ($Action -eq 'Check') {
 Add-Type -AssemblyName System.Windows.Forms
 $title = "$($manifest.name) 更新"
 try {
-    $offer = Get-ToolRelease $tool ''
+    $offer = Get-ToolRelease $tool '' -LocalPython $localPython
     if ($Version -and $offer.version -cne $Version) { throw '可下載的版本已變更，請重新開啟工具以檢查更新。' }
     if (-not $offer) {
         [void][Windows.Forms.MessageBox]::Show("目前版本 v$($tool.Version)，沒有可安裝的新版。", $title)
@@ -62,10 +66,15 @@ try {
     $launcher = @{
         'agents-cfg-manager' = @('Run-Agents-Cfg-Manager.bat', 'Run-Agents-Cfg-Manager-Web.bat')
         'git-ref-manager' = @('Run-Git-Ref-Manager.bat', 'Run-Git-Ref-Manager-Web.bat')
+        'kvm-scope' = @('Run-CLI.bat', 'Run-MCP.bat', 'Run-Service.bat', 'Run-Web.bat', 'find-python.bat',
+            'standalone_update.py', 'ui/tb-standalone-update.js')
         'build-runner' = @('Run-CLI.bat', 'Run-Web.bat')
+        'code-flow' = @('Run-CLI.bat', 'Run-MCP.bat', 'Run-Web.bat', 'find-python.bat', 'mcp_server.py',
+            'standalone_update.py', 'ui/tb-standalone-update.js', 'rules/edk2.json')
         'hlk-viewer' = @('Launch-HLK.ps1', 'HLK-Web.ps1')
         'key-manager' = @('run_windows.bat')
         'script-editor' = @('Run-Script-Editor.bat', 'Launch-SE.ps1', 'Script-Web.ps1')
+        'swb-list' = @('Run-CLI.bat', 'Run-Web.bat', 'find-python.bat', 'standalone_update.py', 'ui/tb-standalone-update.js')
     }
     Install-ToolRelease $store $tool $offer {
         foreach ($file in @('Standalone-Update.ps1', 'Tool-Updates.ps1') + $launcher[$tool.Id]) {
@@ -73,7 +82,7 @@ try {
                 throw "新版套件缺少 $file，請聯絡發布者。"
             }
         }
-    } {} {} | Out-Null
+    } {} {} -Standalone:($tool.Id -eq 'code-flow') | Out-Null
     [void][Windows.Forms.MessageBox]::Show("已安裝 v$($offer.version)。請關閉工具，再用原本的啟動檔開啟。", $title)
 } catch {
     [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, $title, 'OK', 'Error')

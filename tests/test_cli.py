@@ -42,7 +42,7 @@ class BuildRunnerTests(unittest.TestCase):
             workspaces.append({"id": name.lower(), "name": name, "path": str(workspace)})
         self.write(self.data / "workspaces.json", workspaces)
         self.write(self.data / "settings.json", {"maxConcurrentJobs": 1})
-        for name in ("fail", "hold", "success", "gate"):
+        for name in ("fail", "hold", "success", "gate", "hidden-error"):
             self.write(recipes / f"{name}.json", {
                 "name": name, "steps": [{"name": "Build", "argv": ["fake build.bat", name, "sample argument"]}],
                 "env": {"BUILD_RUNNER_TEST_PYTHON": sys.executable},
@@ -99,6 +99,16 @@ class BuildRunnerTests(unittest.TestCase):
         self.assertEqual(record["id"], status["id"])
         self.assertEqual(record["state"], "failed")
         self.assertEqual(record["rootError"], report["rootError"])
+
+    def test_error_in_the_log_fails_a_build_that_exits_zero(self):
+        result = self.cli("run", "--workspace", "PlatformA", "--recipe", "hidden-error", "--wait", code=1)
+        status = result["result"]
+        self.assertEqual(status["state"], "failed")
+        self.assertEqual(status["exitCode"], 0)
+        self.assertIn("GenFv: ERROR 3000", status["message"])
+        record = self.cli("history")["result"][0]
+        self.assertEqual(record["state"], "failed")
+        self.assertEqual(record["rootError"]["kind"], "build")
 
     def test_stop_advances_queue_and_same_folder_queues_behind(self):
         self.cli("concurrency", "3")

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-18
+
 ### 介面改版（ui-kit 4.0）
 
 - **6 個分頁**：總覽／Build／紀錄／Workspace／流程／設定。歷史管理移到「紀錄」底下，工作排程移到「流程」底下。頁首改成 ui-kit 4.0 appbar，嵌在 Hub 時跟著 Hub 的風格。
@@ -18,6 +20,13 @@
 - `POST /api/jobs`（與 `/jobs/check`）新增 `tweaks`（每個啟用步驟要拿掉的 argv 位置與要加的參數）與 `artifactDest`（這次的產出物目的地，套用到規則組每條規則，不改存檔）。Job 紀錄會保留 `tweaks`、`artifactDest`、`stepNames`。
 - 每一步開始時在 build.log 寫入 `[Build Runner] ━━ 第 n／m 步 · 名稱 ━━ 指令`。
 - 子程序預設 `PYTHONUNBUFFERED=1`，Python 建置腳本的輸出不再整塊延遲寫入 log。
+
+### 修正
+
+- **建置失敗卻顯示成功**：以前只看結束代碼，腳本失敗後仍回傳 0 就會顯示「成功」。現在也看 log：有編譯、連結、make 或 EDK II 工具格式的錯誤（例如 `GenFv: ERROR 3000`、`error 7000`），或結尾是 `- Failed -`，就算失敗，並寫出是 log 第幾行。這時不會複製產出物。腳本自己印的 `ERROR:` 或 Python traceback 只列在分析裡，不會改變結果。
+- **「另存成新 Recipe」存了跟原本一樣**：參數表的改動以前不會存進去，畫面也沒有說明。現在「另存成新 Recipe」和「存回 Recipe」會把這些改動存成同名的 preset，並讓新 Recipe 直接使用；額外參數打了但還沒按 Enter 的也會一起存。
+- **Build 頁又能選 preset**：改版時漏掉的選單加回「怎麼建」，可選 preset、照 Recipe 或不用 preset，也可以「另存目前參數為 preset」。
+- 「執行中」的閃爍燈號改成一秒只重畫兩三次（ui-kit 4.0.1）。原本的平滑動畫會讓整頁以螢幕更新率不停重畫，一直吃 GPU。
 
 ## [0.6.1] - 2026-11-27
 

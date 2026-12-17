@@ -349,7 +349,19 @@ def run(data, job_id):
         failure = 1
         message = str(exc)
 
-    if failure is None and plan.get("artifactRules"):
+    # The script's exit code alone is not enough: a wrapper can return 0 after a failed build.
+    hidden = None
+    report = None
+    try:
+        report = logtools.triage(log_path)
+        if failure is None:
+            hidden = logtools.build_error(report)
+    except OSError as exc:
+        message = message or f"Unable to read the build log: {exc}"
+    if hidden:
+        message = f"結束代碼是 0，但 log 第 {hidden['line']} 行有建置錯誤：{hidden['text'][:300]}"
+
+    if failure is None and hidden is None and plan.get("artifactRules"):
         with jobs.lock(data):
             row["step"] = "Artifacts"
             jobs.save(data, row)
@@ -363,13 +375,8 @@ def run(data, job_id):
         except (OSError, jobs.ToolError) as exc:
             row["artifactErrors"] = [{"message": str(exc)}]
 
-    try:
-        report = logtools.triage(log_path)
-    except OSError as exc:
-        report = None
-        message = message or f"Unable to read the build log: {exc}"
     with jobs.lock(data):
-        jobs.finish(data, row, "failed" if failure is not None else "success",
+        jobs.finish(data, row, "failed" if failure is not None or hidden else "success",
                     failure if failure is not None else 0, message=message, report=report)
         jobs.dispatch(data, breakaway=contained)
 

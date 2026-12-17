@@ -75,6 +75,9 @@
         <div class="tb-card tb-stack">
           <div class="br-step"><span class="br-step__n">2</span><h2 class="tb-card__title">怎麼建</h2><span class="tb-spacer"></span><span class="tb-muted tb-small">自動帶入這一包上次用的 Recipe</span></div>
           <div class="br-recipes" id="recipe-pick"></div>
+          <div class="tb-field" id="preset-field" hidden><label class="tb-field__label" for="build-preset">參數 preset（只用在這一次）</label>
+            <div class="tb-row"><select class="tb-select br-w-auto" id="build-preset"></select>
+              <button class="tb-btn tb-btn--sm" type="button" id="save-preset" title="把目前參數表的勾選存成 preset，之後可以直接選"><i data-tb-icon="save"></i>另存目前參數為 preset</button></div></div>
         </div>
 
         <details class="tb-card br-tweak" id="tweak">

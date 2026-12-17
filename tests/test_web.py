@@ -802,7 +802,7 @@ class WebTests(unittest.TestCase):
         original_path = "/api/jobs/" + original["id"]
         original_folder = self.data / "jobs" / original["id"]
         deadline = time.monotonic() + 8
-        while not (original_folder / "build.log").read_bytes() and time.monotonic() < deadline:
+        while b"Original plan" not in (original_folder / "build.log").read_bytes() and time.monotonic() < deadline:
             time.sleep(.05)
         self.assertIn(b"Original plan", (original_folder / "build.log").read_bytes())
         self.assertEqual(original["branch"], "restart-original")

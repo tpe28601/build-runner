@@ -122,7 +122,8 @@ class MCPTests(unittest.TestCase):
         job_id = self.tool("start_build", workspace="sample", recipe=recipe["id"])["jobId"]
         status = self.wait_for_job(job_id)
         self.assertEqual(status["state"], "success")
-        self.assertEqual([line["text"] for line in self.tool("read_log", jobId=job_id)["lines"]],
+        lines = [line["text"] for line in self.tool("read_log", jobId=job_id)["lines"]]
+        self.assertEqual([line for line in lines if not line.startswith("[Build Runner]")],
                          ["Clean step", "Build step -r"])
         self.assertFalse((self.data / "recipes").exists())
 

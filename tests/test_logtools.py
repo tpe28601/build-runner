@@ -7,6 +7,25 @@ from build_runner import logtools
 
 
 class LogTests(unittest.TestCase):
+    def test_build_error_ignores_loose_matches(self):
+        cases = (
+            ("sample.c(12): error C2065: unknown identifier\n- Done -\n", True),
+            ("GenFv: ERROR 3000: Invalid\n- Done -\n", True),
+            ("build.py...\n : error 7000: Failed to execute command\n", True),
+            ("compiling\n- Failed -\n", True),
+            ("lld-link: error: undefined symbol: Foo\n", True),
+            # Printed by scripts in builds that did finish: shown in triage, but not a failed build.
+            ("ERROR: optional signing key not found, skipped\n- Done -\n", False),
+            ("Traceback (most recent call last):\n- Done -\n", False),
+            ("GenFw.exe --output error_table.efi\n- Done -\n", False),
+            ("0 errors\n- Done -\n", False),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / "build.log"
+                path.write_text(text, encoding="utf-8")
+                self.assertEqual(logtools.build_error(logtools.triage(path)) is not None, expected)
+
     def test_log_search_and_byte_offsets_with_windows_encodings(self):
         for encoding in ("utf-8", "utf-16", "cp950"):
             with self.subTest(encoding=encoding), tempfile.TemporaryDirectory() as temp:

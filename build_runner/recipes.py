@@ -146,7 +146,9 @@ def prepare(workspace, recipe, preset=None, *, table=None, overrides=None, tweak
             raise ToolError("INVALID_TWEAKS", f"第 {index} 個步驟沒有這個參數位置。")
         argv = [arg for position, arg in enumerate(argv) if position not in removed]
         if step.get("useParams") and table is not None:
-            args, values = paramsets.resolve(table, preset if preset is not None else step.get("preset"), overrides)
+            chosen = preset if preset is not None else step.get("preset")
+            # An empty preset means the table's own defaults.
+            args, values = paramsets.resolve(table, None if chosen == "" else chosen, overrides)
             argv = [*argv, *args]
             used_table = True
         elif step.get("useParams") and step.get("preset"):
