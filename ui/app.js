@@ -514,32 +514,46 @@ function dayLabel(value) {
   return day.toLocaleDateString("zh-TW");
 }
 
+// Groups for the 紀錄 list: [label, rows]. Rows come in queue order, where a finished Job can sit between
+// two active ones; put the active Jobs first and sort the rest by end time so no group shows up twice.
+function groupJobs(rows) {
+  const ended = (row) => Date.parse(row.endedAt || row.queuedAt);
+  const sorted = [
+    ...rows.filter((row) => activeStates.has(row.state)),
+    ...rows.filter((row) => !activeStates.has(row.state)).sort((a, b) => ended(b) - ended(a)),
+  ];
+  const groups = [];
+  for (const row of sorted) {
+    const label = activeStates.has(row.state) ? "執行與排隊" : dayLabel(row.endedAt || row.queuedAt);
+    if (label !== groups.at(-1)?.[0]) groups.push([label, []]);
+    groups.at(-1)[1].push(row);
+  }
+  return groups;
+}
+
 function renderJobList() {
   $("chip-active").textContent = jobs.filter((row) => activeStates.has(row.state)).length;
   $("chip-failed").textContent = jobs.filter((row) => row.state === "failed").length;
   const rows = jobs.filter(jobMatches);
   const list = $("job-list");
   const nodes = [];
-  let group = "";
-  for (const row of rows) {
-    const label = activeStates.has(row.state) ? "執行與排隊" : dayLabel(row.endedAt || row.queuedAt);
-    if (label !== group) {
-      group = label;
-      nodes.push(element("div", "br-jgroup", label));
+  for (const [label, items] of groupJobs(rows)) {
+    nodes.push(element("div", "br-jgroup", label));
+    for (const row of items) {
+      const item = element("button", "br-jitem" + (row.id === log.id ? " is-active" : ""));
+      item.type = "button";
+      item.dataset.job = row.id;
+      const dot = element("span", "tb-dot tb-dot--" + ({ running: "busy", queued: "warn", success: "ok", failed: "danger" }[row.state] || "off"));
+      const right = element("span", "br-jitem__r");
+      if (row.state === "running" && row.startedAt) right.dataset.start = row.startedAt;
+      else right.textContent = row.endedAt ? new Date(row.endedAt).toLocaleTimeString("zh-TW", { hour12: false, hour: "2-digit", minute: "2-digit" }) : states[row.state];
+      const lines = jobCommands(row);
+      const current = currentStepIndex(row);
+      const sub = element("span", "br-jitem__s", (lines[current >= 0 ? current : lines.length - 1]?.line) || row.recipe);
+      item.append(dot, element("span", "br-jitem__t", row.workspace + " · " + row.recipe), right, sub);
+      item.addEventListener("click", () => { chooseLog(row.id); renderJobList(); pollLog().catch((error) => announce(error.message, true)); });
+      nodes.push(item);
     }
-    const item = element("button", "br-jitem" + (row.id === log.id ? " is-active" : ""));
-    item.type = "button";
-    item.dataset.job = row.id;
-    const dot = element("span", "tb-dot tb-dot--" + ({ running: "busy", queued: "warn", success: "ok", failed: "danger" }[row.state] || "off"));
-    const right = element("span", "br-jitem__r");
-    if (row.state === "running" && row.startedAt) right.dataset.start = row.startedAt;
-    else right.textContent = row.endedAt ? new Date(row.endedAt).toLocaleTimeString("zh-TW", { hour12: false, hour: "2-digit", minute: "2-digit" }) : states[row.state];
-    const lines = jobCommands(row);
-    const current = currentStepIndex(row);
-    const sub = element("span", "br-jitem__s", (lines[current >= 0 ? current : lines.length - 1]?.line) || row.recipe);
-    item.append(dot, element("span", "br-jitem__t", row.workspace + " · " + row.recipe), right, sub);
-    item.addEventListener("click", () => { chooseLog(row.id); renderJobList(); pollLog().catch((error) => announce(error.message, true)); });
-    nodes.push(item);
   }
   list.replaceChildren(...(nodes.length ? nodes : [empty(jobs.length ? "沒有符合的 Job。" : "還沒有 Job。到 Build 頁開始第一個建置。")]));
   updateElapsed();
