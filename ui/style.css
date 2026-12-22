@@ -1,13 +1,13 @@
 /* Build Runner 版面（ui-kit 4.0）。元件一律用 ui-kit，這裡只放工具自己的骨架。
- * 自家 CSP 是 style-src 'self'：HTML 不能寫 style 屬性，動態尺寸由 JS 用 element.style 設定。 */
+ * HTML 不寫 style 屬性，動態尺寸由 JS 用 element.style 設定（CSP 的 'unsafe-inline' 只為 xterm.js 開）。 */
 html, body { height: 100%; }
 html { overflow: hidden; }
 a.tb-btn, a.tb-tab { text-decoration: none; }
 body.tb-app { margin: 0; overflow: hidden; }
 .br-shell { display: flex; flex-direction: column; gap: var(--tb-space-3); height: 100vh; padding: var(--tb-space-3); box-sizing: border-box; min-width: 0; }
 .br-appbar { flex: none; }
-.br-logo { display: inline-grid; place-items: center; width: 26px; height: 26px; border-radius: 8px; background: var(--tb-accent); color: var(--tb-accent-fg); align-self: center; }
-.br-run { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--tb-border); background: var(--tb-surface-2); color: var(--tb-text); font: inherit; font-size: var(--tb-fs-xs); cursor: pointer; white-space: nowrap; }
+.br-logo { display: inline-grid; place-items: center; width: 26px; height: 26px; border-radius: min(8px, var(--tb-radius)); background: var(--tb-accent); color: var(--tb-accent-fg); align-self: center; }
+.br-run { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: var(--tb-pill, 999px); border: 1px solid var(--tb-border); background: var(--tb-surface-2); color: var(--tb-text); font: inherit; font-size: var(--tb-fs-xs); cursor: pointer; white-space: nowrap; }
 .br-run:hover { border-color: var(--tb-accent); }
 .br-main { flex: 1; min-height: 0; overflow: auto; scrollbar-width: none; }
 .br-main::-webkit-scrollbar { display: none; }
@@ -61,7 +61,7 @@ body.tb-app { margin: 0; overflow: hidden; }
 .br-argstep { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 10px; border-radius: var(--tb-radius); background: var(--tb-surface-2); }
 .br-argstep__n { font-size: var(--tb-fs-xs); color: var(--tb-muted); min-width: 64px; }
 .br-argstep__exe { font: var(--tb-fs-sm) var(--tb-mono); font-weight: 600; margin-right: 4px; }
-.br-arg { display: inline-flex; align-items: center; gap: 5px; padding: 2px 6px 2px 9px; border-radius: 999px; border: 1px solid var(--tb-border-strong); background: var(--tb-surface); color: var(--tb-text); font: inherit; cursor: pointer; }
+.br-arg { display: inline-flex; align-items: center; gap: 5px; padding: 2px 6px 2px 9px; border-radius: var(--tb-pill, 999px); border: 1px solid var(--tb-border-strong); background: var(--tb-surface); color: var(--tb-text); font: inherit; cursor: pointer; }
 .br-arg code { font: var(--tb-fs-sm) var(--tb-mono); }
 .br-arg svg { opacity: .55; }
 .br-arg:hover { border-color: var(--tb-danger); }
@@ -74,7 +74,7 @@ body.tb-app { margin: 0; overflow: hidden; }
 .br-addrow { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: var(--tb-space-2); }
 .br-addparam { position: relative; }
 .br-suggest { position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 30; display: flex; flex-direction: column; padding: 4px; border-radius: var(--tb-radius); background: var(--tb-surface-solid); border: 1px solid var(--tb-border-strong); box-shadow: var(--tb-shadow); }
-.br-suggest button { display: flex; gap: 10px; align-items: baseline; padding: 6px 8px; border: 0; border-radius: 6px; background: none; color: var(--tb-text); font: inherit; text-align: left; cursor: pointer; }
+.br-suggest button { display: flex; gap: 10px; align-items: baseline; padding: 6px 8px; border: 0; border-radius: min(6px, var(--tb-radius)); background: none; color: var(--tb-text); font: inherit; text-align: left; cursor: pointer; }
 .br-suggest button:hover { background: var(--tb-accent-soft); }
 .br-suggest code { font: var(--tb-fs-sm) var(--tb-mono); color: var(--tb-accent); min-width: 70px; }
 .br-suggest span { font-size: var(--tb-fs-sm); color: var(--tb-muted); }
@@ -98,7 +98,8 @@ body.tb-app { margin: 0; overflow: hidden; }
 .br-cmds__row.is-cur .br-cmds__n::before { content: "▶"; color: var(--tb-accent); }
 .br-cmds__row.is-cur .br-cmds__n { font-size: 0; }
 .br-cmds__row.is-cur .br-cmds__n::before { font-size: 9px; }
-.br-cmds__copy { position: absolute; top: 4px; right: 4px; }
+/* 圖示對齊第一行指令：按鈕高 = 上下內距 6px＋一行字高 */
+.br-cmds__copy.tb-btn { position: absolute; top: 0; right: 4px; height: calc(12px + var(--tb-fs-xs) * 1.6); min-height: 0; }
 .tb-job .br-cmds { grid-column: 1 / -1; margin: 6px 0 2px; }
 .br-jcmds { margin-top: 4px; }
 .br-cmdcell { max-width: 520px; }
@@ -126,13 +127,15 @@ body.tb-app { margin: 0; overflow: hidden; }
 .br-jitem__r { font-size: var(--tb-fs-xs); color: var(--tb-muted); white-space: nowrap; }
 .br-jitem .tb-progress { grid-column: 2 / 4; height: 4px; }
 .br-jobs__detail { display: flex; flex-direction: column; gap: var(--tb-space-2); min-height: 0; min-width: 0; }
-.br-jobhead { display: flex; align-items: center; gap: var(--tb-space-3); padding: 12px 16px; flex-wrap: wrap; }
-.br-jobhead__main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+/* 標題和按鈕同一列；說明與指令框用整個寬度，右邊界和按鈕切齊 */
+.br-jobhead { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px var(--tb-space-3); padding: 12px 16px; }
+.br-jobhead__main { display: contents; }
+.br-jobhead__main > :not(:first-child) { grid-column: 1 / -1; min-width: 0; }
 .br-jobhead__title { margin: 0; font-size: var(--tb-fs-lg); }
-.br-jobhead__act { display: flex; gap: 6px; }
+.br-jobhead__act { grid-area: 1 / 2; display: flex; justify-content: flex-end; gap: 6px; }
 .br-detailbar { display: flex; align-items: center; gap: var(--tb-space-2); flex-wrap: wrap; }
 .br-triage { display: flex; gap: 6px; }
-.br-hit { display: inline-flex; gap: 5px; align-items: baseline; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--tb-border); background: var(--tb-surface); color: var(--tb-muted); font: inherit; font-size: var(--tb-fs-xs); cursor: pointer; }
+.br-hit { display: inline-flex; gap: 5px; align-items: baseline; padding: 3px 10px; border-radius: var(--tb-pill, 999px); border: 1px solid var(--tb-border-strong); background: var(--tb-surface-2); color: var(--tb-muted); font: inherit; font-size: var(--tb-fs-xs); cursor: pointer; }
 .br-hit b { font-size: var(--tb-fs-sm); }
 .br-hit--err b { color: var(--tb-danger); }
 .br-hit--warn b { color: var(--tb-warn); }
@@ -149,7 +152,7 @@ body.tb-app { margin: 0; overflow: hidden; }
 .br-wslist { display: flex; flex-direction: column; gap: var(--tb-space-2); }
 .br-ws { gap: var(--tb-space-3); padding: 12px 14px; }
 .br-ws > input { accent-color: var(--tb-accent); width: 16px; height: 16px; margin: 0; }
-.br-ws__icon { display: inline-grid; place-items: center; width: 34px; height: 34px; border-radius: 10px; background: var(--tb-surface-2); color: var(--tb-muted); }
+.br-ws__icon { display: inline-grid; place-items: center; width: 34px; height: 34px; border-radius: min(10px, var(--tb-radius)); background: var(--tb-surface-2); color: var(--tb-muted); }
 .br-ws .tb-list__title { display: flex; align-items: center; gap: 8px; }
 .br-ws__git { display: flex; flex-direction: column; gap: 2px; width: 280px; font-size: var(--tb-fs-sm); min-width: 0; }
 .br-ws__git > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -221,15 +224,6 @@ body.tb-app { margin: 0; overflow: hidden; }
 .br-hit--err span { color: var(--tb-danger); }
 .br-hit--warn span { color: var(--tb-warn); }
 .br-jitem .tb-dot { justify-self: center; }
-
-/* log：像 cmd 一樣有顏色；每一步開頭有分隔列 */
-.log-line--err .log-text { color: var(--tb-danger); }
-.log-line--warn .log-text { color: var(--tb-warn); }
-.log-line--ok .log-text { color: var(--tb-ok); }
-.log-line--info .log-text { color: var(--tb-accent); }
-.log-line--step { margin-top: 6px; background: color-mix(in srgb, var(--tb-accent) 12%, transparent); }
-.log-line--step .log-text { color: var(--tb-accent); font-weight: 700; }
-.log-line--step:first-child { margin-top: 0; }
 
 /* ---- 舊元件（流程、歷史、設定、對話框） ---- */
 [hidden] { display: none !important; }
@@ -305,19 +299,20 @@ legend { margin-bottom: 8px; }
 .filters button[aria-pressed="true"] { border-color: var(--tb-accent); background: var(--tb-accent-soft); color: var(--tb-accent); }
 .filters span { font: var(--tb-fs-xs) var(--tb-mono); color: var(--tb-muted); }
 .log-controls { justify-content: space-between; }
+/* log 終端機（logterm.js）：左邊行號、右邊 xterm；底色由 logterm.js 依主題設定 */
 .log-output {
-  height: clamp(240px, 48vh, 650px); overflow: auto; overscroll-behavior: contain;
-  min-height: 160px; resize: vertical;
-  border: 1px solid var(--tb-border); border-radius: var(--tb-radius-lg);
-  background: var(--tb-surface-2); font: var(--tb-fs-sm)/1.6 var(--tb-mono);
+  display: flex; min-height: 160px; overflow: hidden;
+  border: 1px solid var(--tb-border); border-radius: var(--tb-radius-lg); background: var(--tb-surface-2);
 }
-.log-output:focus-visible { outline: 2px solid var(--tb-accent); outline-offset: 2px; }
-.log-line { display: grid; grid-template-columns: 7ch minmax(0, 1fr); min-height: 1.6em; }
-.log-number { text-align: right; padding-right: 10px; color: var(--tb-muted); user-select: none; }
-.log-text { padding-right: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
-.log-line.is-match { background: var(--tb-accent-soft); }
-.log-line.is-target { background: var(--tb-warn-soft); box-shadow: inset 3px 0 var(--tb-warn); }
-.log-line mark { color: var(--tb-text); background: var(--tb-warn-soft); }
+.log-output:focus-within { outline: 2px solid var(--tb-accent); outline-offset: 2px; }
+.log-term { flex: 1; min-width: 0; display: flex; }
+.log-gutter {
+  flex: none; min-width: 8ch; margin: 0; padding: 0 10px 0 0; overflow: hidden;
+  text-align: right; color: var(--tb-muted); user-select: none;
+}
+.log-screen { flex: 1; min-width: 0; overflow: hidden; }
+.log-screen .xterm { height: 100%; }
+.log-screen .xterm .xterm-viewport { background: transparent !important; }
 .triage summary { cursor: pointer; }
 .triage-summary { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; vertical-align: middle; }
 .triage .tb-btn { margin-top: 6px; text-align: left; white-space: normal; overflow-wrap: anywhere; justify-content: start; }
@@ -394,19 +389,19 @@ input[type="file"] { min-width: 0; max-width: 100%; }
 /* Build 頁的 Branch／Commit 挑選對話框：左樹右表（仿 TortoiseGit），勾選排成 Build 佇列 */
 .commit-dialog { width: min(1400px, 100%); }
 .commit-dialog .tb-dialog__title { font-size: var(--tb-fs-lg); }
-.commit-pick-body { display: grid; grid-template-columns: clamp(150px, 24%, 280px) minmax(0, 1fr); gap: 0; border: 1px solid var(--tb-border); border-radius: 8px; margin-block: var(--tb-space-2); }
+.commit-pick-body { display: grid; grid-template-columns: clamp(150px, 24%, 280px) minmax(0, 1fr); gap: 0; border: 1px solid var(--tb-border); border-radius: min(8px, var(--tb-radius)); margin-block: var(--tb-space-2); }
 .ref-tree { min-width: 0; padding: var(--tb-space-2); border-inline-end: 1px solid var(--tb-border); max-height: 40vh; overflow: auto; }
 .ref-nodes { display: grid; gap: 1px; min-width: 0; padding: 0; margin: 0; list-style: none; }
 .ref-node-children { margin-inline-start: 9px; padding-inline-start: 7px; border-inline-start: 1px dotted var(--tb-border-strong); }
-.ref-node-row { display: flex; align-items: center; gap: 2px; padding-inline-end: 6px; border-radius: 6px; min-width: 0; }
+.ref-node-row { display: flex; align-items: center; gap: 2px; padding-inline-end: 6px; border-radius: min(6px, var(--tb-radius)); min-width: 0; }
 .ref-node-row.is-active { background: var(--tb-accent-soft); }
 .ref-node-row.is-active .ref-node { color: var(--tb-accent); font-weight: 650; }
 .ref-arrow { flex: none; width: 16px; border: 0; background: none; color: var(--tb-muted); font-size: var(--tb-fs); padding: 0; }
 button.ref-arrow { cursor: pointer; }
-.ref-node { flex: 1 1 auto; min-width: 0; text-align: left; border: 0; background: none; color: var(--tb-text); font: inherit; font-size: var(--tb-fs); padding: 4px 6px; border-radius: 6px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ref-node { flex: 1 1 auto; min-width: 0; text-align: left; border: 0; background: none; color: var(--tb-text); font: inherit; font-size: var(--tb-fs); padding: 4px 6px; border-radius: min(6px, var(--tb-radius)); cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ref-node:hover { background: var(--tb-surface-2); }
 .branch-table { display: grid; align-content: start; gap: 1px; padding: 4px; max-height: 40vh; overflow: auto; min-width: 0; }
-.branch-row { display: grid; grid-template-columns: auto minmax(0, 1.5fr) 11.5rem 11.5rem minmax(0, 1fr); gap: var(--tb-space-3); align-items: center; padding: 4px var(--tb-space-2); border-radius: 6px; font-size: var(--tb-fs); cursor: pointer; }
+.branch-row { display: grid; grid-template-columns: auto minmax(0, 1.5fr) 11.5rem 11.5rem minmax(0, 1fr); gap: var(--tb-space-3); align-items: center; padding: 4px var(--tb-space-2); border-radius: min(6px, var(--tb-radius)); font-size: var(--tb-fs); cursor: pointer; }
 .branch-row > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .branch-row:hover { background: var(--tb-accent-soft); }
 .branch-row input { margin: 0; cursor: pointer; }
@@ -415,7 +410,7 @@ button.ref-arrow { cursor: pointer; }
 .branch-head:hover { background: var(--tb-surface); }
 .branch-name { font-weight: 550; }
 .commit-list { display: grid; gap: 2px; max-height: 30vh; overflow: auto; margin-block-end: var(--tb-space-2); }
-.commit-row { display: grid; grid-template-columns: auto 5.5rem 8.6rem 9rem minmax(0, 1fr); gap: var(--tb-space-3); align-items: center; width: 100%; padding: 5px var(--tb-space-2); border-radius: 6px; cursor: pointer; font-size: var(--tb-fs); }
+.commit-row { display: grid; grid-template-columns: auto 5.5rem 8.6rem 9rem minmax(0, 1fr); gap: var(--tb-space-3); align-items: center; width: 100%; padding: 5px var(--tb-space-2); border-radius: min(6px, var(--tb-radius)); cursor: pointer; font-size: var(--tb-fs); }
 .commit-row:hover { background: var(--tb-accent-soft); }
 .commit-row input { margin: 0; }
 .commit-sha { font-family: var(--tb-mono); }
@@ -424,7 +419,7 @@ button.ref-arrow { cursor: pointer; }
 .commit-pick-queue-field { display: grid; gap: var(--tb-space-2); margin-block: var(--tb-space-3); }
 .commit-pick-queue-field .tb-btn { justify-self: start; }
 .commit-queue { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; margin: 0; padding: 0; list-style: none; }
-.commit-queue-row { display: flex; align-items: center; gap: var(--tb-space-2); padding: 3px var(--tb-space-2); border: 1px solid var(--tb-border); border-radius: 6px; font-size: var(--tb-fs); }
+.commit-queue-row { display: flex; align-items: center; gap: var(--tb-space-2); padding: 3px var(--tb-space-2); border: 1px solid var(--tb-border); border-radius: min(6px, var(--tb-radius)); font-size: var(--tb-fs); }
 .commit-queue-label { flex: 1 1 auto; min-width: 0; font-family: var(--tb-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .commit-queue-move { padding: 2px 12px; font-size: var(--tb-fs); }
 #build-queue { margin-block-start: var(--tb-space-2); }

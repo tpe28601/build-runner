@@ -5,11 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Build Runner</title>
   <link rel="stylesheet" href="/ui-kit.css">
+  <link rel="stylesheet" href="/xterm.css">
   <link rel="stylesheet" href="/style.css">
   <script src="/tb-theme.js" data-tb-tool></script>
   <script defer src="/tb-icons.js"></script>
   <script defer src="/tb-kit.js"></script>
   <script defer src="/tb-dirpicker.js"></script>
+  <script defer src="/xterm.js"></script>
+  <script defer src="/logterm.js"></script>
   <script defer src="/app.js"></script>
   <script defer src="/config.js"></script>
   <script defer src="/build.js"></script>
@@ -182,7 +185,7 @@
               <label class="tb-check tb-small"><input type="checkbox" id="follow" checked>追蹤最新輸出</label>
             </div>
             <div id="triage" class="triage" hidden></div>
-            <div id="log-output" class="log-output" tabindex="0" role="region" aria-label="Build log"><div id="live-lines"></div><div id="archive-lines" hidden></div></div>
+            <div id="log-output" class="log-output" role="region" aria-label="Build log"><div id="live-lines" class="log-term"></div><div id="archive-lines" class="log-term" hidden></div></div>
             <p id="log-footer" class="tb-small tb-muted">選擇 Job 即可查看輸出。</p>
           </div>
           <div class="br-fill" id="ai-pane" hidden>

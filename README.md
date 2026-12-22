@@ -58,4 +58,4 @@ py -3 -m unittest discover -s tests
 
 ## 授權
 
-[MIT](LICENSE)。介面圖示來自 [Lucide](https://lucide.dev)（ISC 授權）。
+[MIT](LICENSE)。介面圖示來自 [Lucide](https://lucide.dev)（ISC 授權）。紀錄頁的終端機使用 [xterm.js](https://github.com/xtermjs/xterm.js) 6.0.0（MIT 授權，全文見 [THIRD_PARTY.txt](ui/THIRD_PARTY.txt)）。

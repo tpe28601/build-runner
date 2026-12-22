@@ -6,10 +6,9 @@ const filters = [...document.querySelectorAll("[data-kind]")];
 // 6 visible tabs; 歷史管理 lives under 紀錄 and 排程 under 流程 (own hash, parent tab lit).
 const pages = ["overview", "build", "log", "history", "workspaces", "recipes", "schedules", "settings"];
 const navParent = { history: "log", schedules: "recipes" };
-const LOG_POLL_MS = 300;    // live log refresh while a running Job is on screen
+const LOG_POLL_MS = 100;    // live log refresh while a running Job is on screen
 const activeStates = new Set(["queued", "running"]);
-const LIVE_WINDOW = 5000;   // max recent lines kept in the log DOM
-const TAIL_LINES = 2000;    // first-screen lines for a finished job
+const TAIL_LINES = 20000;   // lines loaded when a log is opened
 const states = { queued: "排隊中", running: "執行中", success: "成功", failed: "失敗", stopped: "已停止", unknown: "未判定" };
 const tones = { queued: "warn", running: "accent", success: "ok", failed: "danger", stopped: "dry" };
 // 與後端 build_runner/prompts.py 相同的提示偵測（账号/密码/passphrase 等待輸入）
@@ -26,8 +25,8 @@ let worktreeRepo = "";
 let log = newLog("");
 
 function newLog(id) {
-  return { id, offset: 0, line: 1, partial: "", index: -1, total: 0, kind: "", highlighted: [],
-    target: null, searchVersion: 0, jumpVersion: 0, lastScan: 0, dirty: true, final: false,
+  return { id, offset: 0, index: -1, total: 0, kind: "", matches: [], word: "",
+    target: 0, searchVersion: 0, jumpVersion: 0, lastScan: 0, dirty: true, final: false,
     reading: false, scanning: false, searching: 0, booting: true, promptSeen: false, tail: "", triageKey: "" };
 }
 
@@ -1127,8 +1126,7 @@ function chooseLog(id) {
   log = newLog(id);
   $("log-query").value = "";
   $("follow").checked = true;
-  $("live-lines").replaceChildren();
-  $("archive-lines").replaceChildren();
+  liveLog.reset();
   $("triage").replaceChildren();
   $("triage").hidden = true;
   $("log-state").replaceWith(Object.assign(badge(), { id: "log-state", textContent: "尚未選擇 Job" }));
@@ -1144,91 +1142,75 @@ function chooseLog(id) {
   renderJobHead();
 }
 
+// Terminal views: the live output, and the lines around a jump target that is
+// older than what the live view still keeps (created on first use).
+const terminalOptions = {
+  onFollow: (on) => { $("follow").checked = on; },
+  onFind: () => { $("log-query").focus(); $("log-query").select(); },
+};
+const liveLog = LogTerm.create($("live-lines"), terminalOptions);
+let archiveLog;
+
 function showLive() {
-  $("archive-lines").replaceChildren();
   $("archive-lines").hidden = true;
   $("live-lines").hidden = false;
   $("back-live").hidden = true;
-  if ($("follow").checked) $("log-output").scrollTop = $("log-output").scrollHeight;
+  if ($("follow").checked) liveLog.setFollow(true);
 }
 
-const LOG_RULES = [
-  [/^\[Build Runner\] ━━/, "step"],
-  [/\berror\b|\bfatal\b|- Failed -|\bfailed\b/i, "err"],
-  [/\bwarning\b/i, "warn"],
-  [/^- Done -|Build total time|\bsucceeded\b/i, "ok"],
-  [/^Building \.\.\.|^\[Build Runner\]|^Active Platform|^GenFv|^Processing meta-data/, "info"],
-];
-
-function lineClass(text) {
-  for (const [pattern, name] of LOG_RULES) if (pattern.test(text)) return " log-line--" + name;
-  return "";
-}
-
-function lineNode(number, text, prefix) {
-  const kind = lineClass(text);
-  const row = element("div", "log-line" + kind);
-  row.id = prefix + "-" + number;
-  // Step headers read better without the tool's own marker prefix.
-  const shown = kind === " log-line--step" ? text.replace(/^\[Build Runner\] /, "") : text;
-  row.append(element("span", "log-number", number), element("span", "log-text", shown));
-  return row;
-}
-
-function trimLive(limit) {
-  const container = $("live-lines");
-  while (container.childElementCount > limit) container.firstElementChild.remove();
+function logOnScreen() {
+  // Inside the Hub a hidden tool is a display:none iframe: nothing has a box.
+  return !document.hidden && $("log-output").getClientRects().length > 0;
 }
 
 function appendLog(view, text) {
-  const output = $("log-output");
-  const live = $("live-lines");
   // Keep the log's last lines across chunks: an input prompt can end exactly on
   // a read boundary, so only a cumulative tail can be matched (updateEnterBanner).
   view.tail = (view.tail + text).slice(-4096);
-  const lines = (view.partial + text).split("\n");
-  view.partial = lines.pop();
-  if (live.lastElementChild?.dataset.partial) live.lastElementChild.remove();
-  // A large chunk can contain more lines than the retained window.
-  const skip = Math.max(0, lines.length - LIVE_WINDOW);
-  view.line += skip;
-  const fragment = document.createDocumentFragment();
-  for (const line of lines.slice(skip)) fragment.append(lineNode(view.line++, line.replace(/\r$/, ""), "live"));
-  if (view.partial) {
-    const last = lineNode(view.line, view.partial, "live");
-    last.dataset.partial = "true";
-    fragment.append(last);
-  }
-  live.append(fragment);
-  trimLive(LIVE_WINDOW - $("archive-lines").childElementCount);
-  if ($("follow").checked && !live.hidden) output.scrollTop = output.scrollHeight;
-  $("log-footer").textContent = "保留 " + live.childElementCount.toLocaleString("zh-TW") + " 行近期輸出";
+  liveLog.append(text);
+}
+
+function updateLogFooter() {
+  if (!log.id || log.booting || !logOnScreen()) return;
+  const { first, count } = liveLog.range();
+  $("log-footer").textContent = count
+    ? "可往回看到第 " + first.toLocaleString("zh-TW") + " 行，共 " + count.toLocaleString("zh-TW") + " 行。往上捲會停住，捲回最底繼續跟著跑。"
+    : "等待輸出…";
+}
+
+function highlightLog(view) {
+  const shown = $("archive-lines").hidden ? liveLog : archiveLog;
+  shown.highlight(view.matches, view.word, view.target);
 }
 
 async function jumpTo(number) {
   const view = log;
   const version = ++view.jumpVersion;
+  const current = () => view === log && version === view.jumpVersion;
   $("follow").checked = false;
-  view.target?.classList.remove("is-target");
-  let target = $("live-" + number);
-  if (target) {
+  await liveLog.settle();
+  if (!current()) return;
+  if (liveLog.rowOfLine(number) >= 0) {
     showLive();
+    liveLog.fit();
+    liveLog.reveal(number);
   } else {
     const { result } = await api("/jobs/" + view.id + "/log?line=" + number);
-    if (view !== log || version !== view.jumpVersion) return;
-    const archive = $("archive-lines");
-    archive.replaceChildren(...result.lines.map((line, offset) => lineNode(result.firstLine + offset, line, "archive")));
-    trimLive(LIVE_WINDOW - archive.childElementCount);
+    if (!current()) return;
+    liveLog.setFollow(false);
     $("live-lines").hidden = true;
-    archive.hidden = false;
+    $("archive-lines").hidden = false;
     $("back-live").hidden = false;
-    target = $("archive-" + number);
+    archiveLog ||= LogTerm.create($("archive-lines"), { onFind: terminalOptions.onFind });
+    archiveLog.fit();
+    archiveLog.reset(result.firstLine);
+    archiveLog.append(result.lines.map((line) => line + "\n").join(""));
+    await archiveLog.settle();
+    if (!current()) return;
+    archiveLog.reveal(number);
   }
-  if (!target) return;
-  view.target = target;
-  target.classList.add("is-target");
-  const output = $("log-output");
-  output.scrollTop += target.getBoundingClientRect().top - output.getBoundingClientRect().top - 24;
+  view.target = number;
+  highlightLog(view);
 }
 
 // ---------- 輸入提示（等待按 Enter 的帳密／passphrase 提示）----------
@@ -1284,25 +1266,9 @@ function renderSearch(view, result) {
   $("previous").disabled = $("next").disabled = !enabled || !result.total;
   const position = view.index >= 0 && view.index < result.total ? view.index + 1 + " / " : "";
   $("match-count").textContent = enabled ? position + result.total + " 筆" : "輸入關鍵字或選擇分類";
-  for (const node of view.highlighted) {
-    node.classList.remove("is-match");
-    const content = node.lastElementChild;
-    if (content.firstElementChild) content.textContent = content.textContent;
-  }
-  view.highlighted = [];
-  if (!enabled) return;
-  for (const match of result.matches) {
-    const node = $("live-" + match.line) || $("archive-" + match.line);
-    if (!node) continue;
-    node.classList.add("is-match");
-    view.highlighted.push(node);
-    const content = node.lastElementChild;
-    const text = content.textContent;
-    const index = query ? text.toLowerCase().indexOf(query.toLowerCase()) : -1;
-    if (index !== -1) content.replaceChildren(
-      text.slice(0, index), element("mark", "", text.slice(index, index + query.length)), text.slice(index + query.length),
-    );
-  }
+  view.matches = enabled ? result.matches.map((match) => match.line) : [];
+  view.word = query;
+  highlightLog(view);
 }
 
 async function scan(view, jump = false) {
@@ -1345,7 +1311,7 @@ async function pollLog() {
         if (view !== log) return;
         view.booting = false;   // only after success: a failed tail must not degrade to ?from=0
         view.offset = result.nextOffset;
-        view.line = result.startLine;
+        liveLog.reset(result.startLine);
         if (result.text) appendLog(view, result.text);
         view.promptSeen = promptAtTail(view.tail);
         if (job && !activeStates.has(job.state)) view.final = true;
@@ -1384,7 +1350,10 @@ listen($("log-job"), "change", () => {
   return pollLog();
 });
 listen($("back-live"), "click", () => { $("follow").checked = true; showLive(); });
-listen($("follow"), "change", () => { if ($("follow").checked) showLive(); });
+listen($("follow"), "change", () => {
+  if ($("follow").checked) showLive();
+  else liveLog.setFollow(false);
+});
 
 let searchTimer;
 $("log-query").addEventListener("input", () => {
@@ -1463,7 +1432,7 @@ async function navigate() {
 async function fastLog() {
   try {
     const job = page === "log" && jobs.find((row) => row.id === log.id);
-    if (job && job.state === "running" && !document.hidden) await pollLog();
+    if (job && job.state === "running" && logOnScreen()) await pollLog();
   } catch {
     // tick() reports errors; this loop only speeds up the live view.
   } finally {
@@ -1493,6 +1462,13 @@ function renderThemeButton() {
   themeButton.setAttribute("aria-label", themeButton.title);
 }
 document.addEventListener("tb-theme-change", renderThemeButton);
+// The Hub's stylesheet arrives after the theme attributes, so also check when a stylesheet loads.
+function rethemeLogs() {
+  for (const view of [liveLog, archiveLog]) if (view?.retheme()) highlightLog(log);
+}
+new MutationObserver(rethemeLogs).observe(document.documentElement, { attributes: true });
+document.addEventListener("load", (event) => { if (event.target.tagName === "LINK") rethemeLogs(); }, true);
+setInterval(updateLogFooter, 500);
 themeButton.addEventListener("click", () => {
   const { modes } = TbTheme;
   TbTheme.set(modes[(modes.indexOf(TbTheme.get().mode) + 1) % modes.length]);

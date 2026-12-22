@@ -29,6 +29,9 @@ STATIC_FILES = {
     "/index.html": ("index.html", "text/html"),
     "/style.css": ("style.css", "text/css"),
     "/app.js": ("app.js", "text/javascript"),
+    "/logterm.js": ("logterm.js", "text/javascript"),
+    "/xterm.js": ("xterm.js", "text/javascript"),
+    "/xterm.css": ("xterm.css", "text/css"),
     "/config.js": ("config.js", "text/javascript"),
     "/operations.js": ("operations.js", "text/javascript"),
     "/packs.js": ("packs.js", "text/javascript"),
@@ -89,8 +92,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         ancestors = " ".join(("'self'", *self.server.hub_origins))
         theme_sources = " ".join(f"{origin}/tool-theme.css" for origin in self.server.hub_origins)
+        # xterm.js writes its cell sizes and colours into <style> elements, hence
+        # 'unsafe-inline' for styles only; scripts stay limited to 'self'.
         self.send_header("Content-Security-Policy",
-                         f"default-src 'self'; style-src 'self' {theme_sources}; "
+                         f"default-src 'self'; style-src 'self' 'unsafe-inline' {theme_sources}; "
                          f"base-uri 'none'; form-action 'none'; frame-ancestors {ancestors}")
         self.send_header("Cache-Control", "no-store")
         super().end_headers()

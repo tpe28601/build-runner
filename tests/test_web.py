@@ -66,6 +66,11 @@ class WebTests(unittest.TestCase):
         self.assertIn(b"Build Runner", body)
         self.assertIn("frame-ancestors 'self' http://127.0.0.1:8700 http://localhost:8700",
                       headers["Content-Security-Policy"])
+        # The log terminal needs inline styles; scripts must stay limited to our own files.
+        self.assertIn("default-src 'self'; style-src 'self' 'unsafe-inline'", headers["Content-Security-Policy"])
+        self.assertNotIn("script-src", headers["Content-Security-Policy"])
+        for path in ("/xterm.js", "/xterm.css", "/logterm.js"):
+            self.assertEqual(self.request("HEAD", path)[0], 200, path)
         self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
         self.assertEqual(headers["Referrer-Policy"], "no-referrer")
         self.assertEqual(self.request("HEAD", "/app.js")[:2], (200, b""))
