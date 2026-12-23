@@ -76,7 +76,7 @@ def execute(args):
     warnings = []
     code = 0
     if command == "workspaces":
-        latest = {row["workspaceId"]: row["state"] for row in history.list_history(data)}
+        latest = history.last_results(data)
         result = [{**row, **workspaces.git_state(row["path"]), "lastResult": latest.get(row["id"])}
                   for row in workspaces.list_workspaces(data)]
     elif command == "workspace-add":

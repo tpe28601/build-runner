@@ -9,8 +9,9 @@ import time
 import unittest
 from unittest import mock
 
-from build_runner import history, jobs
+from build_runner import cli, history, jobs, workspaces
 from build_runner.paths import ToolError
+from build_runner.web_api import Api, HttpError
 
 
 class FinishTests(unittest.TestCase):
@@ -216,6 +217,29 @@ class FinishTests(unittest.TestCase):
         self.assertEqual(jobs.sweep_orphans(self.data), [])
         self.recover()
         self.assertEqual(self.results(), [(self.row["id"], "success", 0)])
+
+    def test_workspaces_stay_available_with_a_bad_history(self):
+        (self.data / "workspaces.json").write_text(json.dumps(
+            [{"id": name, "name": name, "path": str(self.data)} for name in ("lab", "desk")]), encoding="utf-8")
+        api, args = Api(self.data, {}, None), mock.Mock(command="workspaces", data_dir=str(self.data))
+        good = b'{"id": "%s", "workspaceId": "lab", "state": "success"}\n' % (b"d" * 32)
+        bad_rows = (b'{"id": 5, "workspaceId": "lab", "state": "failed"}', b'{"id": [], "workspaceId": "lab"}',
+                    b'{"id": "x", "workspaceId": []}', b'{"id": "x", "state": "failed"}', b"5", b"not json", b"\xff")
+        with mock.patch.object(workspaces, "git_state", return_value={}):
+            for bad in bad_rows:
+                with self.subTest(bad=bad):
+                    (self.data / "history.jsonl").write_bytes(good + bad + b"\n")
+                    status, body = api.route("GET", "/api/workspaces", {}, None)
+                    self.assertEqual((status, {row["id"]: row["lastResult"] for row in body["result"]}),
+                                     (200, {"lab": "success", "desk": None}))
+                    self.assertEqual({row["id"]: row["lastResult"] for row in cli.execute(args)[0]},
+                                     {"lab": "success", "desk": None})
+            with self.unreadable_history():
+                status, body = api.route("GET", "/api/workspaces", {}, None)
+                self.assertEqual((status, len(body["result"])), (200, 2))
+            (self.data / "history.jsonl").write_bytes(good + bad_rows[0] + b"\n")
+            with self.assertRaises((ToolError, HttpError)):
+                api.route("GET", "/api/history", {}, None)
 
 
 if __name__ == "__main__":

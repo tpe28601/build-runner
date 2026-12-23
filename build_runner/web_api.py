@@ -411,7 +411,7 @@ class Api:
 
     def workspace_route(self, method, body):
         if method == "GET":
-            last = {row["workspaceId"]: row["state"] for row in history.list_history(self.data)}
+            last = history.last_results(self.data)
             # Keep the list fast: "git status" is slow on huge trees and the
             # page fills the dirty badge afterwards via /workspaces/dirty.
             rows = workspaces.list_workspaces(self.data)

@@ -26,21 +26,40 @@ def list_history(data):
         raise ToolError("INVALID_HISTORY", "history.jsonl contains an invalid record.", 1) from exc
 
 
-def find(data, job_ids):
-    """Map job ID to its row. Skips damaged lines; raises OSError when the file cannot be read."""
+def valid_rows(data):
+    """Rows that can be used even when other lines are damaged. Raises OSError when the file cannot be read."""
     try:
         lines = (data / "history.jsonl").read_bytes().splitlines()
     except FileNotFoundError:
-        return {}
-    found = {}
+        return []
+    rows = []
     for line in lines:
         try:
             row = json.loads(line)
         except ValueError:
             continue
-        if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"] in job_ids:
+        if isinstance(row, dict) and isinstance(row.get("id"), str):
+            rows.append(row)
+    return rows
+
+
+def find(data, job_ids):
+    """Map job ID to its row. Raises OSError when the file cannot be read."""
+    found = {}
+    for row in valid_rows(data):
+        if row["id"] in job_ids:
             found.setdefault(row["id"], row)
     return found
+
+
+def last_results(data):
+    """Map workspace ID to the state of its last build. Only a hint, so a bad history never raises."""
+    try:
+        rows = valid_rows(data)
+    except OSError:
+        return {}
+    return {row["workspaceId"]: row["state"] for row in rows
+            if isinstance(row.get("workspaceId"), str) and isinstance(row.get("state"), str)}
 
 
 def append(data, record):
