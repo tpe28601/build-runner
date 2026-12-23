@@ -384,8 +384,24 @@ def dispatch(data, *, breakaway=False):
         running_rows.append(row)
 
 
+def recorded_result(data, job_id):
+    """The history row of a job that already finished, or None."""
+    try:
+        return next((row for row in history.list_history(data) if row.get("id") == job_id), None)
+    except (OSError, ToolError):
+        return None
+
+
 def finish(data, row, state, exit_code, *, message=None, report=None):
     """Finalize a job while holding the job lock."""
+    recorded = recorded_result(data, row["id"])
+    if recorded:
+        # The result reached history but saving the status failed: finish that save.
+        row.clear()
+        row.update({key: value for key, value in recorded.items()
+                    if key not in ("durationSec", "rootError", "logPath")})
+        save(data, row)
+        return row
     log_path = job_dir(data, row["id"]) / "build.log"
     ended = now()
     start = row["startedAt"]
