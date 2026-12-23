@@ -14,12 +14,13 @@ from .paths import ToolError
 
 
 def list_history(data):
+    """All rows, oldest build first."""
     try:
         with (data / "history.jsonl").open(encoding="utf-8") as stream:
             rows = [json.loads(line) for line in stream if line.strip()]
         if not all(isinstance(row, dict) and isinstance(row.get("id", ""), str) for row in rows):
             raise ValueError("not a job record")
-        return rows
+        return by_end_time(rows)
     except FileNotFoundError:
         return []
     except (ValueError, UnicodeError) as exc:
@@ -58,7 +59,7 @@ def last_results(data):
         rows = valid_rows(data)
     except OSError:
         return {}
-    return {row["workspaceId"]: row["state"] for row in rows
+    return {row["workspaceId"]: row["state"] for row in by_end_time(rows)
             if isinstance(row.get("workspaceId"), str) and isinstance(row.get("state"), str)}
 
 
@@ -93,8 +94,20 @@ def timestamp(row):
     try:
         value = datetime.fromisoformat(row.get("endedAt") or "")
         return value if value.tzinfo else value.astimezone()
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError, OSError):
         return None
+
+
+def by_end_time(rows):
+    """Order rows by the time builds ended: a row that could not be written at once is appended late.
+
+    A row without a usable time stays right behind the one before it.
+    """
+    keyed, last = [], datetime.min.replace(tzinfo=timezone.utc)
+    for row in rows:
+        last = timestamp(row) or last
+        keyed.append((last, row))
+    return [row for _, row in sorted(keyed, key=lambda item: item[0])]
 
 
 def filtered(rows, workspace=None, state=None, start=None, end=None):

@@ -46,6 +46,21 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(history.prune(self.data, {"count": 1}), [rows[0]["id"], rows[1]["id"]])
         self.assertEqual(len(history.list_history(self.data)), 1)
 
+    def test_rows_follow_the_time_builds_ended(self):
+        def ids(*rows):
+            history.replace(self.data, [{"id": name, "endedAt": ended} for name, ended in rows])
+            return "".join(row["id"] for row in history.list_history(self.data))
+
+        early, late = "2026-11-01T08:00:00+08:00", "2026-11-01T01:00:00+00:00"
+        self.assertEqual(ids(("a", late), ("b", early)), "ba")
+        self.assertEqual(ids(("a", early), ("b", early), ("c", early)), "abc")
+        # Without a usable time a row stays right behind the one before it.
+        self.assertEqual(ids(("a", None), ("b", late), ("c", "?"), ("d", 5), ("e", early)), "aebcd")
+        self.assertEqual(ids(("a", early), ("b", "0001-01-01T00:00:00")), "ab")
+        history.replace(self.data, [{"id": "a", "endedAt": late}, {"id": "b", "endedAt": early}])
+        history.prune(self.data, {"count": 1})
+        self.assertEqual([row["id"] for row in history.list_history(self.data)], ["a"])
+
     def test_prune_without_rules_keeps_everything(self):
         make_job(self.data, "a" * 32)
         self.assertEqual(history.prune(self.data, {}), [])

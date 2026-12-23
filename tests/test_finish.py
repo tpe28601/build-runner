@@ -218,6 +218,36 @@ class FinishTests(unittest.TestCase):
         self.recover()
         self.assertEqual(self.results(), [(self.row["id"], "success", 0)])
 
+    def late_result(self, count):
+        """A ends first, but history takes its row only after the one of B."""
+        (self.data / "settings.json").write_text(json.dumps({"historyRetention": {"count": count}}), encoding="utf-8")
+        first = {**self.row, "workspaceId": "lab"}
+        second = {**first, "id": "b" * 32}
+        for row in (first, second):
+            jobs.save(self.data, row)
+            (jobs.job_dir(self.data, row["id"]) / "build.log").write_text(row["id"], encoding="utf-8")
+        with self.unreadable_history():
+            with mock.patch.object(jobs, "now", return_value="2026-11-01T00:00:01.000+00:00"):
+                jobs.finish(self.data, first, "failed", 1)
+        with mock.patch.object(jobs, "now", return_value="2026-11-01T00:00:02.000+00:00"):
+            jobs.finish(self.data, second, "success", 0)
+        self.recover()
+        return first["id"], second["id"]
+
+    def test_late_row_does_not_push_out_a_newer_build(self):
+        _, newer = self.late_result(1)
+        self.assertEqual([row["id"] for row in history.list_history(self.data)], [newer])
+        self.assertTrue((jobs.job_dir(self.data, newer) / "build.log").is_file())
+        self.assertEqual(jobs.get_job(self.data, newer)["state"], "success")
+        self.assertNotIn("historyPending", self.saved())
+
+    def test_late_row_is_listed_in_the_order_builds_ended(self):
+        older, newer = self.late_result(5)
+        self.assertEqual([row["id"] for row in history.list_history(self.data)], [older, newer])
+        self.assertEqual(history.last_results(self.data), {"lab": "success"})
+        for job_id in (older, newer):
+            self.assertTrue((jobs.job_dir(self.data, job_id) / "build.log").is_file())
+
     def test_workspaces_stay_available_with_a_bad_history(self):
         (self.data / "workspaces.json").write_text(json.dumps(
             [{"id": name, "name": name, "path": str(self.data)} for name in ("lab", "desk")]), encoding="utf-8")
