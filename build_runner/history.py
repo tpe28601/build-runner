@@ -16,7 +16,10 @@ from .paths import ToolError
 def list_history(data):
     try:
         with (data / "history.jsonl").open(encoding="utf-8") as stream:
-            return [json.loads(line) for line in stream if line.strip()]
+            rows = [json.loads(line) for line in stream if line.strip()]
+        if not all(isinstance(row, dict) and isinstance(row.get("id", ""), str) for row in rows):
+            raise ValueError("not a job record")
+        return rows
     except FileNotFoundError:
         return []
     except (ValueError, UnicodeError) as exc:
@@ -35,7 +38,7 @@ def find(data, job_ids):
             row = json.loads(line)
         except ValueError:
             continue
-        if isinstance(row, dict) and row.get("id") in job_ids:
+        if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"] in job_ids:
             found.setdefault(row["id"], row)
     return found
 

@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 from build_runner import history, jobs
+from build_runner.paths import ToolError
 
 
 class FinishTests(unittest.TestCase):
@@ -159,6 +160,31 @@ class FinishTests(unittest.TestCase):
         self.assertEqual(self.saved()["state"], "success")
         rows = [line for line in path.read_bytes().splitlines() if self.row["id"].encode() in line]
         self.assertEqual([json.loads(line)["state"] for line in rows], ["success"])
+
+    def test_row_with_a_wrong_id_does_not_stop_the_queue(self):
+        for bad in (b'{"id": []}', b'{"id": {}}', b'{"id": 5}', b'5', b'null'):
+            for rules in ({}, {"count": 1}):
+                with self.subTest(bad=bad, rules=rules):
+                    path = self.data / "history.jsonl"
+                    path.write_bytes(bad + b"\n")
+                    (self.data / "settings.json").write_text(json.dumps({"historyRetention": rules}), encoding="utf-8")
+                    jobs.save(self.data, self.row)
+                    with self.dead():
+                        jobs.reconcile(self.data)
+                    self.assertEqual(self.saved()["state"], "failed")
+                    self.assertEqual(path.read_bytes().count(self.row["id"].encode() + b'"'), 1)
+                    self.assertTrue(path.read_bytes().startswith(bad))
+                    with self.assertRaises(ToolError):
+                        history.list_history(self.data)
+
+    def test_waiting_result_settles_next_to_a_row_with_a_wrong_id(self):
+        self.fail_save("success", 0)
+        path = self.data / "history.jsonl"
+        path.write_bytes(b'{"id": []}\n' + path.read_bytes())
+        with self.unreadable_history():
+            self.recover()
+        self.recover()
+        self.assertEqual(self.saved()["state"], "success")
 
     def test_restart_link_survives_settling(self):
         self.fail_save("success", 0)
