@@ -18,6 +18,7 @@ from .paths import ROOT, ToolError, file_lock, read_json, write_json
 
 ACTIVE = {"queued", "running"}
 RESTARTABLE = ACTIVE | {"stopped", "failed"}
+HISTORY_WAIT_SEC = 1   # antivirus or a sync tool can hold history.jsonl for a moment
 
 
 def now():
@@ -73,7 +74,9 @@ def sweep_orphans(data, *, max_age_sec=24 * 3600):
             row = read_json(folder / "status.json")
         except (ToolError, OSError, ValueError):
             row = None   # corrupt status file: still sweep the folder once it is old enough
-        if (isinstance(row, dict) and row.get("state") in ACTIVE) or folder.name in known:
+        if isinstance(row, dict) and (row.get("state") in ACTIVE or row.get("historyPending")):
+            continue
+        if folder.name in known:
             continue
         try:
             newest = max((item.stat().st_mtime for item in folder.rglob("*") if item.is_file()), default=0)
@@ -132,6 +135,7 @@ def runner_matches(row, token):
 
 
 def recover_dead(data, rows):
+    settle_results(data, rows)
     for row in rows:
         if row["state"] == "running":
             with process_token(row["pid"]) as token:
@@ -141,6 +145,10 @@ def recover_dead(data, rows):
 
 def reconcile(data):
     rows = list_jobs(data)
+    if any(row.get("historyPending") for row in rows):
+        with lock(data):
+            rows = list_jobs(data)
+            settle_results(data, rows)
     for row in rows:
         if row["state"] == "running":
             with process_token(row["pid"]) as token:
@@ -385,35 +393,35 @@ def dispatch(data, *, breakaway=False):
 
 
 def recorded_result(data, job_id):
-    """The history row of a job that already finished, or None."""
-    try:
-        return next((row for row in history.list_history(data) if row.get("id") == job_id), None)
-    except (OSError, ToolError):
-        return None
+    """The history row of a job that already finished, or None. Raises OSError when history stays unreadable."""
+    deadline = time.monotonic() + HISTORY_WAIT_SEC
+    while True:
+        try:
+            return history.find(data, {job_id}).get(job_id)
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
 
 
-def finish(data, row, state, exit_code, *, message=None, report=None):
-    """Finalize a job while holding the job lock."""
-    recorded = recorded_result(data, row["id"])
-    if recorded:
-        # The result reached history but saving the status failed: finish that save.
-        row.clear()
-        row.update({key: value for key, value in recorded.items()
-                    if key not in ("durationSec", "rootError", "logPath")})
-        save(data, row)
-        return row
-    log_path = job_dir(data, row["id"]) / "build.log"
-    ended = now()
-    start = row["startedAt"]
-    elapsed = (datetime.fromisoformat(ended) - datetime.fromisoformat(start)).total_seconds() if start else 0
-    row.update(state=state, endedAt=ended, exitCode=exit_code)
-    if message:
-        row["message"] = message
+def adopt_result(row, recorded):
+    """Take over the result that history already holds."""
+    restarted = row.get("restartedAs")
+    row.clear()
+    row.update({key: value for key, value in recorded.items()
+                if key not in ("durationSec", "rootError", "logPath")})
+    if restarted:
+        row["restartedAs"] = restarted
+
+
+def record_result(data, row, details):
+    """Append the finished job to history, or keep the details for settle_results."""
     try:
-        history.append(data, {
-            **row, "durationSec": elapsed, "rootError": report["rootError"] if report else None,
-            "logPath": str(log_path), "artifacts": row.get("artifacts", []),
-        })
+        history.append(data, {**row, **details, "artifacts": row.get("artifacts", [])})
+    except OSError as exc:
+        row.update(historyError=str(exc), historyPending=details)
+        return
+    try:
         for pruned_id in history.prune(data, settings(data).get("historyRetention", {})):
             if pruned_id != row["id"]:
                 try:
@@ -422,6 +430,55 @@ def finish(data, row, state, exit_code, *, message=None, report=None):
                     pass
     except (OSError, ToolError) as exc:
         row["historyError"] = str(exc)
+
+
+def settle_results(data, rows):
+    """Check jobs that finished while history was unavailable. Caller holds the job lock.
+
+    History wins when it already has the job; otherwise the job is added now.
+    """
+    waiting = [row for row in rows if row.get("historyPending")]
+    if not waiting:
+        return
+    try:
+        recorded = history.find(data, {row["id"] for row in waiting})
+    except OSError:
+        return   # still unavailable: the queue goes on and the next pass tries again
+    for row in waiting:
+        if row["id"] in recorded:
+            adopt_result(row, recorded[row["id"]])
+        else:
+            details = row.pop("historyPending")
+            row.pop("historyError", None)
+            record_result(data, row, details)
+        save(data, row)
+
+
+def finish(data, row, state, exit_code, *, message=None, report=None):
+    """Finalize a job while holding the job lock."""
+    unreadable = None
+    try:
+        recorded = recorded_result(data, row["id"])
+    except OSError as exc:
+        recorded, unreadable = None, str(exc)
+    if recorded:
+        # The result reached history but saving the status failed: finish that save.
+        adopt_result(row, recorded)
+        save(data, row)
+        return row
+    ended = now()
+    start = row["startedAt"]
+    elapsed = (datetime.fromisoformat(ended) - datetime.fromisoformat(start)).total_seconds() if start else 0
+    row.update(state=state, endedAt=ended, exitCode=exit_code)
+    if message:
+        row["message"] = message
+    details = {"durationSec": elapsed, "rootError": report["rootError"] if report else None,
+               "logPath": str(job_dir(data, row["id"]) / "build.log")}
+    if unreadable:
+        # History may already hold this job, so do not add a second row yet.
+        row.update(historyError=unreadable, historyPending=details)
+    else:
+        record_result(data, row, details)
     save(data, row)
     return row
 

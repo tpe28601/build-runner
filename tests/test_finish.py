@@ -1,7 +1,11 @@
 """One build gets one history row, even when its status file cannot be saved."""
 
+from contextlib import contextmanager
+import json
+import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -17,6 +21,29 @@ class FinishTests(unittest.TestCase):
                     "queuedAt": jobs.now(), "startedAt": jobs.now(), "endedAt": None, "exitCode": None,
                     "artifacts": ["out.bin"]}
         jobs.save(self.data, self.row)
+        retry = mock.patch.object(jobs, "HISTORY_WAIT_SEC", 0, create=True)
+        retry.start()
+        self.addCleanup(retry.stop)
+
+    @contextmanager
+    def unreadable_history(self):
+        """Opening a folder as a file fails the way a locked history does."""
+        path, aside = self.data / "history.jsonl", self.data / "aside.jsonl"
+        if path.exists():
+            path.rename(aside)
+        path.mkdir()
+        try:
+            yield
+        finally:
+            path.rmdir()
+            if aside.exists():
+                aside.rename(path)
+
+    def results(self):
+        return [(row["id"], row["state"], row["exitCode"]) for row in history.list_history(self.data)]
+
+    def saved(self):
+        return jobs.get_job(self.data, self.row["id"])
 
     def dead(self):
         token = mock.MagicMock()
@@ -64,6 +91,105 @@ class FinishTests(unittest.TestCase):
         jobs.finish(self.data, self.row, "success", 0)
         self.assertEqual(jobs.get_job(self.data, self.row["id"])["state"], "success")
         self.assertIn(self.row["id"], (self.data / "history.jsonl").read_text(encoding="utf-8"))
+
+    def test_unreadable_history_does_not_hide_the_recorded_result(self):
+        self.fail_save("success", 0)
+        with self.unreadable_history():
+            self.recover()
+            self.assertNotIn(self.saved()["state"], jobs.ACTIVE)
+            self.recover()
+        self.recover()
+        self.recover()
+        self.assertEqual(self.results(), [(self.row["id"], "success", 0)])
+        saved = self.saved()
+        self.assertEqual((saved["state"], saved["exitCode"]), ("success", 0))
+        for key in ("message", "historyError", "historyPending", "logPath"):
+            self.assertNotIn(key, saved)
+
+    def test_page_refresh_settles_the_result_without_running_jobs(self):
+        self.fail_save("success", 0)
+        with self.unreadable_history(), self.dead():
+            jobs.reconcile(self.data)
+            jobs.reconcile(self.data)
+        rows = jobs.reconcile(self.data)
+        self.assertEqual([row["state"] for row in rows], ["success"])
+        self.assertEqual(self.results(), [(self.row["id"], "success", 0)])
+
+    def test_unrecorded_failure_is_added_once_history_is_readable(self):
+        with self.unreadable_history():
+            self.recover()
+            self.assertTrue(self.saved()["historyError"])
+        self.recover()
+        self.recover()
+        self.assertEqual(self.results(), [(self.row["id"], "failed", 1)])
+        self.assertNotIn("historyError", self.saved())
+
+    def test_live_result_waits_for_history_and_keeps_its_details(self):
+        with self.unreadable_history():
+            jobs.finish(self.data, self.row, "failed", 3, report={"rootError": {"line": 7}})
+        self.assertEqual(self.saved()["state"], "failed")
+        self.recover()
+        row, = history.list_history(self.data)
+        self.assertEqual((row["exitCode"], row["rootError"], row["artifacts"]), (3, {"line": 7}, ["out.bin"]))
+        self.assertGreaterEqual(row["durationSec"], 0)
+        self.assertTrue(row["logPath"].endswith("build.log"))
+        self.assertNotIn("historyError", row)
+        self.assertNotIn("historyPending", row)
+
+    def test_short_read_failure_is_retried(self):
+        self.fail_save("success", 0)
+        find, calls = history.find, []
+
+        def flaky(*args):
+            calls.append(args)
+            if len(calls) < 3:
+                raise PermissionError("locked")
+            return find(*args)
+
+        with mock.patch.object(jobs, "HISTORY_WAIT_SEC", 5), mock.patch.object(history, "find", flaky):
+            self.recover()
+        self.assertEqual(self.saved()["state"], "success")
+        self.assertEqual(len(calls), 3)
+
+    def test_damaged_line_does_not_hide_the_recorded_result(self):
+        self.fail_save("success", 0)
+        path = self.data / "history.jsonl"
+        path.write_bytes(b'not json\n[]\n\xff\n' + path.read_bytes())
+        self.recover()
+        self.assertEqual(self.saved()["state"], "success")
+        rows = [line for line in path.read_bytes().splitlines() if self.row["id"].encode() in line]
+        self.assertEqual([json.loads(line)["state"] for line in rows], ["success"])
+
+    def test_restart_link_survives_settling(self):
+        self.fail_save("success", 0)
+        with self.unreadable_history():
+            self.recover()
+        jobs.save(self.data, {**self.saved(), "restartedAs": "b" * 32})
+        self.recover()
+        self.assertEqual((self.saved()["state"], self.saved()["restartedAs"]), ("success", "b" * 32))
+
+    def test_queue_moves_on_while_history_is_unreadable(self):
+        self.row.update(workspacePath=str(self.data / "one"))
+        jobs.save(self.data, self.row)
+        following = {**self.row, "id": "c" * 32, "state": "queued", "startedAt": None, "queuedAt": jobs.now()}
+        jobs.save(self.data, following)
+        token = mock.MagicMock()
+        token.return_value.__enter__.side_effect = [None, 42]
+        with self.unreadable_history(), mock.patch.object(jobs, "process_token", token), \
+                mock.patch.object(jobs.subprocess, "Popen", return_value=mock.Mock(pid=99)):
+            jobs.dispatch(self.data)
+        self.assertEqual(jobs.get_job(self.data, following["id"])["state"], "running")
+        self.assertNotIn(self.saved()["state"], jobs.ACTIVE)
+
+    def test_waiting_result_is_not_swept_as_an_orphan(self):
+        with self.unreadable_history():
+            jobs.finish(self.data, self.row, "success", 0)
+        old = time.time() - 48 * 3600
+        for path in jobs.job_dir(self.data, self.row["id"]).iterdir():
+            os.utime(path, (old, old))
+        self.assertEqual(jobs.sweep_orphans(self.data), [])
+        self.recover()
+        self.assertEqual(self.results(), [(self.row["id"], "success", 0)])
 
 
 if __name__ == "__main__":

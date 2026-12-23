@@ -23,6 +23,23 @@ def list_history(data):
         raise ToolError("INVALID_HISTORY", "history.jsonl contains an invalid record.", 1) from exc
 
 
+def find(data, job_ids):
+    """Map job ID to its row. Skips damaged lines; raises OSError when the file cannot be read."""
+    try:
+        lines = (data / "history.jsonl").read_bytes().splitlines()
+    except FileNotFoundError:
+        return {}
+    found = {}
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("id") in job_ids:
+            found.setdefault(row["id"], row)
+    return found
+
+
 def append(data, record):
     # Job finalization holds the job lock, so only one writer appends at a time.
     with (data / "history.jsonl").open("ab") as stream:
