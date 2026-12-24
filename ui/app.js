@@ -191,12 +191,15 @@ function timeLabel(value) {
 function artifactSummary(row) {
   const files = row.artifacts || [];
   const errors = row.artifactErrors || [];
-  if (!files.length && !errors.length) return null;
+  const notes = row.artifactWarnings || [];
+  if (!files.length && !errors.length && !notes.length) return null;
   const detail = element("details", "artifact-summary");
-  detail.append(element("summary", "", "產出物 " + files.length + " 個" + (errors.length ? " · 失敗 " + errors.length + " 筆" : "")));
+  detail.append(element("summary", "", "產出物 " + files.length + " 個" + (errors.length ? " · 失敗 " + errors.length + " 筆" : "") +
+    (notes.length ? " · 有舊檔" : "")));
   const list = element("ul", "artifact-results");
   for (const file of files) list.append(element("li", "tb-mono", file));
   for (const error of errors) list.append(element("li", "preview-warning", error.message));
+  for (const note of notes) list.append(element("li", "tb-muted", note));
   detail.append(list);
   return detail;
 }

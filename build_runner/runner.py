@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import time
 
-from . import artifacts, console, jobs, junctions, logtools, prompts, recipes, workspaces
+from . import console, delivery, jobs, junctions, logtools, prompts, recipes, workspaces
 from .paths import data_dir, read_json
 
 
@@ -272,6 +272,7 @@ def run(data, job_id):
     message = None
     contained = False
     alias = None
+    begun = None
     auto_skip = jobs.auto_skip_prompts(data)
     try:
         contain_process_tree()
@@ -303,6 +304,12 @@ def run(data, job_id):
             deadline = time.monotonic() + plan["timeoutSec"]
         git = workspaces.git_state(plan["workspacePath"], include_dirty=False)
         row.update(branch=git["branch"], commit=git["commit"])
+        if plan.get("artifactRules"):
+            row["step"] = "記錄建置前狀態"
+            with jobs.lock(data):
+                jobs.save(data, row)
+            begun = delivery.begin(folder, plan, row)
+            deadline = time.monotonic() + plan["timeoutSec"]
         # Give the step an attachable console for raw-key prompts without showing a window.
         startup = subprocess.STARTUPINFO()
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
@@ -361,22 +368,17 @@ def run(data, job_id):
     if hidden:
         message = f"結束代碼是 0，但 log 第 {hidden['line']} 行有建置錯誤：{hidden['text'][:300]}"
 
-    if failure is None and hidden is None and plan.get("artifactRules"):
+    undelivered = None
+    if failure is None and hidden is None and begun is not None:
         with jobs.lock(data):
             row["step"] = "Artifacts"
             jobs.save(data, row)
-        try:
-            artifact_plan = artifacts.preview(plan["workspacePath"], plan["artifactRules"],
-                                              {**row, "jobId": row["id"],
-                                               "repoRoot": workspaces.repo_root(plan["workspacePath"])})
-            outcome = artifacts.execute(artifact_plan)
-            row["artifacts"] = [item["destination"] for item in (*outcome["files"], *outcome["archives"])]
-            row["artifactErrors"] = outcome["errors"]
-        except (OSError, jobs.ToolError) as exc:
-            row["artifactErrors"] = [{"message": str(exc)}]
+        undelivered = delivery.deliver(folder, plan, row, begun)
+        if undelivered:
+            message = f"建置步驟都完成了（結束代碼 0），但必要的產出物沒有交付：{undelivered}"
 
     with jobs.lock(data):
-        jobs.finish(data, row, "failed" if failure is not None or hidden else "success",
+        jobs.finish(data, row, "failed" if failure is not None or hidden or undelivered else "success",
                     failure if failure is not None else 0, message=message, report=report)
         jobs.dispatch(data, breakaway=contained)
 

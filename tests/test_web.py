@@ -1,3 +1,4 @@
+import hashlib
 import http.client
 import json
 import os
@@ -889,9 +890,19 @@ class WebTests(unittest.TestCase):
              "argv": ["builda.bat", "-r"], "state": "success", "branch": "main",
              "queuedAt": "2026-11-01T00:00:00+00:00", "startedAt": "2026-11-01T00:00:01+00:00",
              "endedAt": "2026-11-01T00:10:00+00:00", "exitCode": 0}), encoding="utf-8")
-        plan = self.api("POST", "/api/artifact-rules/preview",
-                        {"name": "Repo rule", "workspaceId": workspace["id"], "jobId": job_id})["result"]
+        spec = {"name": "Repo rule", "workspaceId": workspace["id"], "jobId": job_id}
+        # A Job from an older version saved no outputs, and the folder may hold a later build.
+        refused = self.api("POST", "/api/artifact-rules/preview", spec, code=409)
+        self.assertEqual(refused["error"]["code"], "ARTIFACT_SNAPSHOT_MISSING")
+        digest = hashlib.sha256(b"rom").hexdigest()
+        (folder / "outputs").mkdir()
+        (folder / "outputs" / digest).write_bytes(b"rom")
+        (folder / "manifest.json").write_text(json.dumps({"files": [
+            {"root": "repo", "path": "Build/DT/Pkg/bios.rom", "size": 3, "sha256": digest, "fresh": True}]}),
+            encoding="utf-8")
+        plan = self.api("POST", "/api/artifact-rules/preview", spec)["result"]
         self.assertEqual([row["source"] for row in plan["files"]], ["Build/DT/Pkg/bios.rom"])
+        self.assertEqual(Path(plan["files"][0]["destination"]), (repo / "out" / "bios.rom").resolve())
 
     @unittest.skipUnless(os.name == "nt", "Uses Windows directory junctions")
     def test_workspace_can_build_from_a_junction_to_the_repo_root(self):

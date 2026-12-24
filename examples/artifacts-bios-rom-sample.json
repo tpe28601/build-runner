@@ -3,6 +3,7 @@
   "rules": [
     {
       "root": "repo",
+      "required": true,
       "select": [
         "Build/DT/XXXXpkg/RELEASE_CLANGPDB/ReleaseBIOS/*.rom"
       ],

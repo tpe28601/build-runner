@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
-from . import ai, artifacts, history, jobs, junctions, logtools, packs, paramsets, recipes, schedule, workspaces
+from . import ai, artifacts, delivery, history, jobs, junctions, logtools, packs, paramsets, recipes, schedule, workspaces
 from .paths import ToolError, config_records, file_lock, named_file, save_config, write_json
 
 
@@ -691,6 +691,7 @@ class Api:
 
     def preview_artifacts(self, body):
         config = artifacts.load(self.data, string(body, "name"))
+        sources = None
         workspace = self.workspace_by_id(string(body, "workspaceId"))
         preview_id = uuid4().hex
         context = {"workspace": workspace["name"], "jobId": preview_id,
@@ -701,7 +702,14 @@ class Api:
             if job["workspaceId"] != workspace["id"] or job["state"] != "success":
                 raise HttpError(400, "INVALID_ARTIFACT_JOB", "請選擇此 Workspace 已成功的 Job。")
             context = {**job, "jobId": job["id"], "repoRoot": workspaces.repo_root(workspace["path"])}
-        plan = artifacts.preview(workspace["path"], config, context)
+            # The folder may hold a later build by now, so only the Job's own copies carry its name.
+            folder = jobs.job_dir(self.data, job["id"])
+            saved = delivery.load(folder)
+            if saved is None:
+                raise HttpError(409, "ARTIFACT_SNAPSHOT_MISSING",
+                                "這個 Job 沒有保存產出物，無法確認檔案屬於它。請改選「不指定 Job」，用目前工作區的檔案。")
+            sources = delivery.saved_sources(folder, saved["files"])
+        plan = artifacts.preview(workspace["path"], config, context, sources)
         with self.mutations:
             while len(self.artifact_previews) >= 20:
                 self.artifact_previews.pop(next(iter(self.artifact_previews)))

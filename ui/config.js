@@ -502,6 +502,10 @@ function renderArtifactRules() {
       field("排除 Glob（相對資料來源，每行一條）", "excludeText", { rows: 2 }),
       ...(rule.zip.enabled && rule.zip.only ? [] : [field("改名範本", "rename")]),
       field("產出目的地（可絕對路徑；相對時置於資料來源下）", "dest", { folder: "absolute" }),
+      editorCheck("必須有這次建出的檔案（只收這次寫入的檔案；沒有或無法交付時，Job 算失敗）", !!rule.required, (value) => {
+        rule.required = value;
+        markArtifactDirty();
+      }),
       editorCheck("建立 ZIP", rule.zip.enabled, (value) => {
         rule.zip.enabled = value;
         markArtifactDirty();
@@ -584,7 +588,10 @@ listen($("artifact-form"), "submit", async () => {
 function artifactJobs() {
   const workspaceId = $("artifact-workspace").value;
   const rows = jobs.filter((job) => job.workspaceId === workspaceId && job.state === "success");
-  selectRecords("artifact-job", rows.map((job) => ({ id: job.id, name: job.recipe + " · " + timeLabel(job.endedAt) })), "不指定 Job");
+  selectRecords("artifact-job", rows.map((job) => ({ id: job.id, name: job.recipe + " · " + timeLabel(job.endedAt) +
+    (job.artifactSnapshot ? "" : "（沒有保存產出物，不能選）") })), "不指定 Job（目前工作區的檔案）");
+  const saved = new Set(rows.filter((job) => job.artifactSnapshot).map((job) => job.id));
+  for (const option of $("artifact-job").options) option.disabled = !!option.value && !saved.has(option.value);
 }
 
 async function refreshArtifactOptions() {

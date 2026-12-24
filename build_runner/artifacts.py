@@ -3,10 +3,10 @@
 from datetime import datetime
 from fnmatch import fnmatchcase
 from functools import lru_cache
+import hashlib
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
-import shutil
 import stat
 import tempfile
 import zipfile
@@ -75,7 +75,11 @@ def normalize(config):
                 raise invalid("zip.only must be a boolean.")
             if only:
                 archive["only"] = True
+        required = row.get("required", False)
+        if type(required) is not bool:
+            raise invalid("required must be a boolean.")
         rows.append({
+            **({"required": True} if required else {}),
             "select": select,
             "exclude": patterns(row.get("exclude", []), "exclude"),
             "rename": required_text(row.get("rename", "{name}{ext}"), "rename"),
@@ -225,7 +229,35 @@ def selection_folder_depth(select):
     return depth
 
 
-def preview(workspace, config, context):
+def select_sources(base, rule):
+    """Files under *base* picked by the rule, by relative path."""
+    excludes = [tuple(pattern.split("/")) for pattern in rule["exclude"]]
+    sources = {}
+    for pattern in rule["select"]:
+        for path in candidates(base, tuple(pattern.split("/")), excludes):
+            relative = path.relative_to(base).as_posix()
+            if any(matches(tuple(relative.split("/")), exclude) for exclude in excludes):
+                continue
+            sources[relative] = path
+            if len(sources) > MAX_FILES:
+                raise invalid(f"An artifact operation supports up to {MAX_FILES} files.")
+    return sources
+
+
+def selected(rule, relative):
+    """Whether the rule picks this relative path. Same result as select_sources, without a folder."""
+    parts = tuple(relative.split("/"))
+    return (any(matches(parts, tuple(pattern.split("/"))) for pattern in rule["select"])
+            and not any(matches(parts[:end], tuple(pattern.split("/")))
+                        for pattern in rule["exclude"] for end in range(1, len(parts) + 1)))
+
+
+def preview(workspace, config, context, sources=None):
+    """Plan every copy and ZIP. The plan holds each file's size and SHA-256, and execute() delivers nothing else.
+
+    *sources*(rule) gives {relative path: {"file", "size", "sha256"}} from a saved Job
+    instead of the files that are in the folder now.
+    """
     root = Path(workspace).resolve()
     if not root.is_dir():
         raise invalid("Workspace directory does not exist.")
@@ -235,25 +267,23 @@ def preview(workspace, config, context):
     values.update(commit7=clean_variable((context.get("commit") or "")[:7]),
                   date=moment.strftime("%Y-%m-%d"), time=moment.strftime("%H%M%S"), name="", ext="")
     values.update({f"param.{key}": clean_variable(value) for key, value in context.get("params", {}).items()})
-    plan = {"workspacePath": str(root), "files": [], "archives": []}
+    plan = {"workspacePath": str(root), "files": [], "archives": [],
+            "required": [index for index, rule in enumerate(config["rules"], 1) if rule.get("required")]}
     reserved = set()
     total_files = 0
     for index, rule in enumerate(config["rules"], 1):
         base = rule_base(rule, root, context)
-        excludes = [tuple(pattern.split("/")) for pattern in rule["exclude"]]
-        sources = {}
-        for pattern in rule["select"]:
-            for path in candidates(base, tuple(pattern.split("/")), excludes):
-                relative = path.relative_to(base).as_posix()
-                if any(matches(tuple(relative.split("/")), exclude) for exclude in excludes):
-                    continue
-                sources[relative] = path
-                if total_files + len(sources) > MAX_FILES:
-                    raise invalid(f"An artifact operation supports up to {MAX_FILES} files.")
-        total_files += len(sources)
+        if sources is None:
+            chosen = {relative: fingerprint(path) for relative, path in select_sources(base, rule).items()}
+        else:
+            chosen = sources(rule)
+        total_files += len(chosen)
+        if total_files > MAX_FILES:
+            raise invalid(f"An artifact operation supports up to {MAX_FILES} files.")
         groups = {}
         zip_only = rule["zip"].get("only", False)
-        for relative, path in sorted(sources.items()):
+        for relative, origin in sorted(chosen.items()):
+            path = PurePosixPath(relative)
             file_values = {**values, "name": clean_variable(path.stem), "ext": clean_variable(path.suffix)}
             dest = destination(base, render(rule["dest"], file_values))
             if zip_only:
@@ -261,7 +291,7 @@ def preview(workspace, config, context):
                 continue
             target = dest / filename(render(rule["rename"], file_values))
             output = available(target, reserved)
-            plan["files"].append({"id": len(plan["files"]), "rule": index, "source": relative, "base": str(base),
+            plan["files"].append({"id": len(plan["files"]), "rule": index, "source": relative, "base": str(base), **origin,
                                   "destination": str(output), "requested": str(target)})
             groups.setdefault(dest, []).append(plan["files"][-1]["id"])
         if rule["zip"]["enabled"]:
@@ -273,18 +303,59 @@ def preview(workspace, config, context):
                 archive = {"rule": index, "destination": str(available(target, reserved)),
                            "requested": str(target), "entries": entries}
                 if zip_only:
-                    archive.update(base=str(base), sourceFolderDepth=selection_folder_depth(rule["select"]))
+                    archive.update(base=str(base), sourceFolderDepth=selection_folder_depth(rule["select"]),
+                                   sources={relative: chosen[relative] for relative in entries})
                 plan["archives"].append(archive)
     return plan
 
 
-def write_unique(path, fallback, writer):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".build-runner-", suffix=".tmp")
+def read_blocks(path):
+    with path.open("rb") as stream:
+        while block := stream.read(1024 * 1024):
+            yield block
+
+
+def fingerprint(path):
+    digest, size = hashlib.sha256(), 0
+    for block in read_blocks(path):
+        digest.update(block)
+        size += len(block)
+    return {"size": size, "sha256": digest.hexdigest()}
+
+
+class SourceChanged(ToolError):
+    def __init__(self, relative):
+        super().__init__("ARTIFACT_SOURCE_CHANGED", f"{relative} 在預覽後改變了，請重新預覽。", 1)
+
+
+def copy_checked(entry, relative, source, stream):
+    """Copy a source and make sure the bytes are the ones in the plan."""
+    digest, size = hashlib.sha256(), 0
+    for block in read_blocks(source):
+        digest.update(block)
+        size += len(block)
+        stream.write(block)
+    if (size, digest.hexdigest()) != (entry["size"], entry["sha256"]):
+        raise SourceChanged(relative)
+
+
+def stage(folder, writer):
+    """Write a complete temporary file next to its destination."""
+    folder.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=folder, prefix=".build-runner-", suffix=".tmp")
     tmp = Path(name)
     try:
-        with os.fdopen(fd, "wb") as stream:
+        with os.fdopen(fd, "w+b") as stream:
             writer(stream)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return tmp
+
+
+def publish(tmp, path, fallback):
+    """Give a staged file its name without overwriting. Returns the name it got."""
+    try:
         for _ in range(MAX_FILES):
             try:
                 # Windows rename fails if the destination exists. On POSIX
@@ -302,11 +373,6 @@ def write_unique(path, fallback, writer):
     raise ToolError("ARTIFACT_COLLISION_LIMIT", "Too many output filename collisions.", 1)
 
 
-def copy_file(source, stream):
-    with source.open("rb") as original:
-        shutil.copyfileobj(original, stream)
-
-
 def artifact_source(base, relative):
     source = base / relative
     if not source.resolve().is_relative_to(base) or not source.is_file() or not safe_entry(source):
@@ -314,40 +380,101 @@ def artifact_source(base, relative):
     return source
 
 
-def zip_files(paths, stream):
+def plan_source(entry, base, relative):
+    return Path(entry["file"]) if "file" in entry else artifact_source(Path(base).resolve(), relative)
+
+
+def zip_checked(members, stream):
+    """members: (plan entry, relative path, source path, name in the archive)."""
     with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED, strict_timestamps=False) as archive:
-        for path, name in paths:
-            archive.write(path, arcname=name)
+        for entry, relative, source, name in members:
+            info = zipfile.ZipInfo.from_file(source, name, strict_timestamps=False)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            with archive.open(info, "w") as target:
+                copy_checked(entry, relative, source, target)
+    with zipfile.ZipFile(stream) as archive:
+        if len(archive.infolist()) != len(members) or archive.testzip() is not None:
+            raise ToolError("ARTIFACT_ZIP_DAMAGED", "ZIP 寫入後檢查失敗，沒有交付。", 1)
 
 
 def execute(plan):
+    """Deliver the plan. Everything is staged and checked first, then renamed into place.
+
+    Nothing is delivered when a source no longer matches the plan or a required rule
+    has an error. Otherwise the files that work are delivered and the rest reported.
+    """
     result = {"files": [], "archives": [], "errors": []}
-    copied = {}
-    for entry in plan["files"]:
-        # Older plans have no per-entry base; they were all Workspace-anchored.
-        base = Path(entry.get("base", plan["workspacePath"])).resolve()
-        try:
-            source = artifact_source(base, entry["source"])
-            actual = write_unique(Path(entry["destination"]), Path(entry["requested"]),
-                                  lambda stream: copy_file(source, stream))
-            copied[entry["id"]] = actual
-            result["files"].append({"source": entry["source"], "destination": str(actual)})
-        except (OSError, ToolError) as exc:
-            result["errors"].append({"source": entry["source"], "message": str(exc)})
-    for entry in plan["archives"]:
-        try:
-            if "sourceFolderDepth" in entry:
-                base = Path(entry["base"]).resolve()
-                depth = entry["sourceFolderDepth"]
-                paths = [(artifact_source(base, relative), "/".join(relative.split("/")[depth:]))
-                         for relative in entry["entries"]]
-            else:
-                paths = [(copied[index], copied[index].name) for index in entry["entries"] if index in copied]
-            if not paths:
+    staged, delivered, stop = [], [], False
+    failures = (OSError, ToolError, zipfile.BadZipFile)
+
+    def failed(entry, exc, **where):
+        nonlocal stop
+        result["errors"].append({**where, "message": str(exc)})
+        stop = stop or isinstance(exc, SourceChanged) or entry["rule"] in plan.get("required", ())
+
+    def deliver(tmp, entry):
+        actual = publish(tmp, Path(entry["destination"]), Path(entry["requested"]))
+        delivered.append(actual)
+        return actual
+
+    try:
+        for entry in plan["files"]:
+            try:
+                source = plan_source(entry, entry["base"], entry["source"])
+                staged.append((entry, source, stage(Path(entry["destination"]).parent,
+                               lambda stream: copy_checked(entry, entry["source"], source, stream))))
+            except failures as exc:
+                failed(entry, exc, source=entry["source"])
+        archives = []
+        for entry in plan["archives"]:
+            if "sources" not in entry:
                 continue
-            actual = write_unique(Path(entry["destination"]), Path(entry["requested"]),
-                                  lambda stream: zip_files(paths, stream))
-            result["archives"].append({"destination": str(actual), "count": len(paths)})
-        except (OSError, ToolError, zipfile.BadZipFile) as exc:
-            result["errors"].append({"destination": entry["destination"], "message": str(exc)})
+            try:
+                depth = entry["sourceFolderDepth"]
+                members = [(origin, relative, plan_source(origin, entry["base"], relative),
+                            "/".join(relative.split("/")[depth:])) for relative, origin in entry["sources"].items()]
+                archives.append((entry, len(members), stage(Path(entry["destination"]).parent,
+                                 lambda stream: zip_checked(members, stream))))
+                staged.append((None, None, archives[-1][2]))
+            except failures as exc:
+                failed(entry, exc, destination=entry["destination"])
+        copied = {}
+        for entry, source, tmp in staged:
+            if stop or entry is None:
+                continue
+            try:
+                copied[entry["id"]] = (entry, entry["source"], source, deliver(tmp, entry))
+                result["files"].append({"source": entry["source"], "destination": str(copied[entry["id"]][3]),
+                                        "size": entry["size"], "sha256": entry["sha256"]})
+            except failures as exc:
+                failed(entry, exc, source=entry["source"])
+        for entry in plan["archives"]:
+            # A ZIP of the copies uses the names they really got.
+            if stop or "sources" in entry:
+                continue
+            try:
+                members = [(*copied[index][:3], copied[index][3].name) for index in entry["entries"] if index in copied]
+                if members:
+                    archives.append((entry, len(members), stage(Path(entry["destination"]).parent,
+                                     lambda stream: zip_checked(members, stream))))
+                    staged.append((None, None, archives[-1][2]))
+            except failures as exc:
+                failed(entry, exc, destination=entry["destination"])
+        for entry, count, tmp in archives:
+            if stop:
+                break
+            try:
+                result["archives"].append({"destination": str(deliver(tmp, entry)), "count": count})
+            except failures as exc:
+                failed(entry, exc, destination=entry["destination"])
+    finally:
+        for _, _, tmp in staged:
+            tmp.unlink(missing_ok=True)
+    if stop:
+        for path in delivered:   # only files this call created a moment ago
+            try:
+                path.unlink()
+            except OSError as exc:
+                result["errors"].append({"destination": str(path), "message": f"無法收回未完成的產出物：{exc}"})
+        result["files"], result["archives"] = [], []
     return result
