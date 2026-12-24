@@ -21,6 +21,22 @@ def encoding_for(data, final=False):
     return "utf-8", 0
 
 
+NOTE = "[Build Runner] ".encode()
+
+
+def decode_part(raw, encoding, final):
+    """(text, number of bytes held back because the last character is incomplete)."""
+    whole = raw.rfind(b"\n") + 1 if encoding == "cp950" else 0
+    text = "".join(decode_line(line, encoding) for line in raw[:whole].splitlines(keepends=True))
+    rest = raw[whole:]
+    if encoding == "cp950" and NOTE in rest:
+        at = rest.index(NOTE)
+        text += rest[:at].decode(encoding, errors="replace")
+        rest, encoding = rest[at:], "utf-8"
+    decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
+    return text + decoder.decode(rest, final=final), len(decoder.getstate()[0])
+
+
 def read_from(path, offset=0, *, final=True, limit=256 * 1024):
     """Return text and the next byte offset, preserving incomplete characters."""
     if offset < 0 or limit < 4:
@@ -41,9 +57,8 @@ def read_from(path, offset=0, *, final=True, limit=256 * 1024):
         encoding, _ = encoding_for(raw, final=at_end)
     if not final and start == 0 and raw in (b"\xff", b"\xfe", b"\xef", b"\xef\xbb"):
         return {"text": "", "nextOffset": 0}
-    decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
-    text = decoder.decode(raw, final=at_end)
-    return {"text": text, "nextOffset": start + len(raw) - len(decoder.getstate()[0])}
+    text, pending = decode_part(raw, encoding, at_end)
+    return {"text": text, "nextOffset": start + len(raw) - pending}
 
 
 TAIL_CHUNK = 256 * 1024
@@ -117,14 +132,9 @@ def tail(path, count, *, final=True):
             start_line = _newline_count(path, start) + 1
     except FileNotFoundError:
         return {"text": "", "nextOffset": 0, "startLine": 1}
-    decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
-    text = decoder.decode(window, final=final)
     # While the job runs, hold back an incomplete trailing character for the next read.
-    pending = 0 if final else len(decoder.getstate()[0])
+    text, pending = decode_part(window, encoding, final)
     return {"text": text, "nextOffset": size - pending, "startLine": start_line}
-
-
-NOTE = "[Build Runner] ".encode()
 
 
 def decode_line(raw, encoding):

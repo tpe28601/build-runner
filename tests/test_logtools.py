@@ -149,6 +149,19 @@ class ColorAndLengthTests(unittest.TestCase):
         report, _ = self.mixed(STEP.format(1), "重試\n- Failed -\n- Done -\n".encode("cp950"), STEP.format(2), "ok\n")
         self.assertEqual(report["result"], "success")
 
+    def test_page_shows_the_runner_notes_in_a_cp950_log(self):
+        note = "[Build Runner] ━━ 第 1/2 步 ━━\n"
+        raw = "測試\n".encode("cp950") + "沒換行".encode("cp950") + note.encode() + "完成\n".encode("cp950")
+        self.path.write_bytes(raw)
+        text = f"測試\n沒換行{note}完成\n"
+        self.assertEqual(logtools.tail(self.path, 50)["text"], text)
+        self.assertEqual(logtools.read_from(self.path)["text"], text)
+        # While the note is being written its last character may be cut in half.
+        end = raw.index("步".encode()) + 1
+        self.path.write_bytes(raw[:end])
+        first = logtools.read_from(self.path, final=False)
+        self.assertEqual((first["text"], first["nextOffset"]), (text[:text.index("步")], end - 1))
+
     def test_only_a_whole_line_is_a_result(self):
         for text in ("- Failed - 0 tests", "- Failed -: none", "- Done - 3 of 4"):
             with self.subTest(text):
