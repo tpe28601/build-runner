@@ -13,6 +13,8 @@ import unittest
 from unittest import mock
 from urllib.parse import urlsplit
 
+from build_runner import jobs
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
