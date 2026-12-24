@@ -92,10 +92,10 @@ def prompt_for(row, log, template=DEFAULT_TEMPLATE, scope="around", start=1, end
     omitted = 0
     if scope == "tail":
         window = logtools.tail(log, 200)
-        first, lines = window["startLine"], window["text"].splitlines()
+        first, lines = window["startLine"], logtools.plain(window["text"]).splitlines()
     elif scope == "full":
         window = logtools.tail(log, 500_000)
-        first, lines = window["startLine"], window["text"].splitlines()
+        first, lines = window["startLine"], logtools.plain(window["text"]).splitlines()
         omitted = first - 1
     elif scope == "range":
         first, last = max(1, int(start)), max(1, int(end))
@@ -103,13 +103,13 @@ def prompt_for(row, log, template=DEFAULT_TEMPLATE, scope="around", start=1, end
             first, last = last, first
         if last - first + 1 > 20_000:
             raise ToolError("INVALID_LOG_RANGE", "Selected log range exceeds 20,000 lines.")
-        lines = list(islice(logtools.iter_lines(log), first - 1, last))
+        lines = list(islice(logtools.plain_lines(log), first - 1, last))
     else:
         center = error_line or (root["line"] if root else max(1, report["lineCount"] - 40))
         if error_line and error_line > report["lineCount"]:
             raise ToolError("INVALID_LOG_RANGE", "選取的錯誤行超出 Log 範圍。")
         first = max(1, center - before)
-        lines = list(islice(logtools.iter_lines(log), first - 1, center + after))
+        lines = list(islice(logtools.plain_lines(log), first - 1, center + after))
     context = "\n".join(f"{number}: {line[:1500]}" for number, line in enumerate(lines, first))
     if omitted:
         context = f"[... first {omitted} lines omitted ...]\n{context}"

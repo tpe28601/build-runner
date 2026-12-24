@@ -110,6 +110,23 @@ class BuildRunnerTests(unittest.TestCase):
         self.assertEqual(record["state"], "failed")
         self.assertEqual(record["rootError"]["kind"], "build")
 
+    def test_colored_or_early_failure_in_the_log_never_reaches_packaging(self):
+        (self.folders["PlatformA"] / "BIOS.rom").write_bytes(b"PREVIOUS")
+        (self.data / "artifacts").mkdir()
+        self.write(self.data / "artifacts" / "rom.json", {"name": "rom", "rules": [
+            {"select": ["*.rom"], "dest": "out", "zip": {"enabled": True, "file": "rom.zip"}}]})
+        done = {"argv": [sys.executable, "-c", "print('- Done -')"]}
+        for output in ("\x1b[01mtest.c:1:23:\x1b[m\x1b[K \x1b[01;31m\x1b[Kerror: \x1b[m\x1b[Kundeclared",
+                       "- Failed -\n" + "Info\n" * 201):
+            with self.subTest(output=output[:20]):
+                self.write(self.data / "recipes" / "rom.json", {
+                    "name": "rom", "artifacts": "rom",
+                    "steps": [{"argv": [sys.executable, "-c", f"print({output!r})"]}, done]})
+                status = self.cli("run", "--workspace", "PlatformA", "--recipe", "rom", "--wait", code=1)["result"]
+                self.assertEqual((status["state"], status["exitCode"]), ("failed", 0))
+                self.assertNotIn("artifacts", status)
+                self.assertFalse((self.folders["PlatformA"] / "out").exists())
+
     def test_stop_advances_queue_and_same_folder_queues_behind(self):
         self.cli("concurrency", "3")
         first = self.start("PlatformA", "hold")

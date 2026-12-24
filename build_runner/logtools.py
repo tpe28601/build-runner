@@ -144,6 +144,20 @@ def iter_lines(path):
             yield raw.decode(line_encoding, errors="replace").rstrip("\r\n")
 
 
+# Terminal control codes: colours and other CSI, titles (OSC), character sets and single-letter codes.
+CONTROL = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[ -/]+[0-~]|[0-Z\\^-~])")
+
+
+def plain(line):
+    """The text a person reads: *line* without terminal control codes."""
+    return CONTROL.sub("", line) if "\x1b" in line else line
+
+
+def plain_lines(path):
+    """Lines for searching, classifying and AI prompts. Numbering matches the raw log."""
+    return map(plain, iter_lines(path))
+
+
 # Order matters: first matching pattern names the category.
 PATTERNS = [
     ("compile", re.compile(r"(?<![\w./\\-])(?P<file>[A-Za-z]:[\\/][^:(]+?|[\w./\\-]+\.(?:c|h|cpp|asm|nasm|s|vfr|hfr|uni|asl|aslc|inf|dec|dsc|fdf))[(:](?P<line>\d+)(?:[,:]\d+)?\)?\s*:\s*(?:fatal )?error\b", re.I)),
@@ -162,6 +176,7 @@ IGNORE = re.compile(
 )
 RESULT_FAIL = re.compile(r"^\s*-\s*Failed\s*-", re.I)
 RESULT_DONE = re.compile(r"^\s*-\s*Done\s*-", re.I)
+STEP = re.compile(r"\[Build Runner\] ━━ 第 \d+／\d+ 步 · ")   # written by runner.run() before each step
 CASCADE = re.compile(r"\b(?:NMAKE\b.*\bU1077|error\s+7000)\b", re.I)
 WARNING = re.compile(r"\bwarning\b(?:\s+[A-Z]+\d+\b|\s*:)", re.I)
 FAIL = re.compile(r"\b(?:failed|failure|fail)\b", re.I)
@@ -225,7 +240,7 @@ def search(path, q="", kind=None):
         raise ValueError("Invalid log search kind")
     query = q.casefold()
     matches = predicates[kind]
-    return [{"line": number, "text": line} for number, line in enumerate(iter_lines(path), 1)
+    return [{"line": number, "text": line} for number, line in enumerate(plain_lines(path), 1)
             if query in line.casefold() and matches(line)]
 
 
@@ -240,7 +255,7 @@ def _search_page(path, q, kind, index, limit):
     total = 0
     matches = []
     query = q.casefold()
-    for number, line in enumerate(iter_lines(path), 1):
+    for number, line in enumerate(plain_lines(path), 1):
         if query not in line.casefold():
             continue
         categories = {
@@ -267,7 +282,7 @@ def build_error(report):
         if error["kind"] in BUILD_KINDS or (error["kind"] == "tool" and TOOL_ERROR.search(error["text"])):
             return error
     if report["result"] == "failed":
-        return {"line": report["lineCount"], "kind": "result", "location": None, "text": "- Failed -", "count": 1}
+        return {"line": report["resultLine"], "kind": "result", "location": None, "text": "- Failed -", "count": 1}
     return None
 
 
@@ -279,10 +294,22 @@ def triage(path):
 def _triage(path):
     errors = {}
     cascades = []
-    tail = deque(maxlen=200)
+    # The last marker of a step is that step's result, however much output follows it,
+    # so a retry can succeed but a later step cannot hide an earlier failure.
+    marker = failed = None
     line_count = 0
-    for line_count, line in enumerate(iter_lines(path), 1):
-        tail.append(line)
+    for line_count, line in enumerate(plain_lines(path), 1):
+        shown = line.rpartition("\r")[2]
+        if RESULT_FAIL.match(shown):
+            marker = ("failed", line_count)
+        elif RESULT_DONE.match(shown):
+            marker = ("success", line_count)
+        step = STEP.search(line)
+        if step:
+            if marker and marker[0] == "failed":
+                failed = failed or marker
+                marker = None
+            line = line[:step.start()]   # output without a final newline ends up before the header
         kind, location = classify(line)
         if not kind:
             continue
@@ -296,15 +323,8 @@ def _triage(path):
             errors[key]["count"] += 1
         else:
             errors[key] = error
-    result = "unknown"
-    for line in reversed(tail):
-        if RESULT_FAIL.match(line):
-            result = "failed"
-            break
-        if RESULT_DONE.match(line):
-            result = "success"
-            break
+    result, result_line = failed or marker or ("unknown", None)
     ordered = list(errors.values())
     root = next((error for error in ordered if error["kind"] in PRIMARY), ordered[0] if ordered else None)
-    return {"result": result, "lineCount": line_count, "rootError": root,
+    return {"result": result, "resultLine": result_line, "lineCount": line_count, "rootError": root,
             "errors": ordered, "cascadeErrors": cascades}

@@ -3,7 +3,7 @@ import codecs
 import tempfile
 import unittest
 
-from build_runner import logtools
+from build_runner import ai, logtools
 
 
 class LogTests(unittest.TestCase):
@@ -51,6 +51,83 @@ class LogTests(unittest.TestCase):
             self.assertEqual(partial, {"text": "start\n", "nextOffset": 6})
             path.write_bytes("start\n測試\n".encode("utf-8"))
             self.assertEqual(logtools.read_from(path, 6)["text"], "測試\n")
+
+
+# What gcc -fdiagnostics-color=always writes: colours plus "erase to end of line".
+GCC_COLOR = ("\x1b[01m\x1b[Ktest.c:1:23:\x1b[m\x1b[K \x1b[01;31m\x1b[Kerror: \x1b[m\x1b[K"
+             "'\x1b[01m\x1b[KMISSING\x1b[m\x1b[K' undeclared\n")
+GCC_PLAIN = "test.c:1:23: error: 'MISSING' undeclared\n"
+STEP = "[Build Runner] ━━ 第 {}／2 步 · Build ━━ build.bat\n"
+
+
+class ColorAndLengthTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.path = Path(temporary.name) / "build.log"
+
+    def write(self, text):
+        self.path.write_text(text, encoding="utf-8", newline="")
+        return logtools.triage(self.path)
+
+    def test_colored_compiler_error_is_found_like_a_plain_one(self):
+        reports = []
+        for text in (GCC_PLAIN, GCC_COLOR):
+            report = self.write("compiling\n" + text + "- Done -\n")
+            found = logtools.build_error(report)
+            self.assertIsNotNone(found, text)
+            page = logtools.search_page(self.path, "", "error", 0, 10)
+            query = logtools.search_page(self.path, "test.c:1:23: error", None, 0, 10)
+            reports.append((report["rootError"], found, page, query["matches"]))
+            self.assertEqual(logtools.search(self.path, kind="error"), page["matches"])
+        self.assertEqual(reports[0], reports[1])
+        self.assertEqual((reports[1][0]["line"], reports[1][0]["location"]), (2, "test.c:1"))
+
+    def test_colored_msvc_link_and_result_lines(self):
+        for text in ("\x1b[31merror\x1b[0m C2065: x\n", "\x1b[91mlld-link: \x1b[0merror: undefined symbol: Foo\n",
+                     "\x1b[31m- Failed -\x1b[0m\n", "\x1b]0;title\x07- Failed -\n"):
+            with self.subTest(text=text):
+                self.assertIsNotNone(logtools.build_error(self.write(text)))
+
+    def test_raw_log_keeps_its_colors(self):
+        self.write(GCC_COLOR)
+        self.assertEqual(logtools.read_from(self.path)["text"], GCC_COLOR)
+        self.assertEqual(logtools.tail(self.path, 5)["text"], GCC_COLOR)
+
+    def test_ai_prompt_has_no_control_codes(self):
+        self.write("compiling\n" + GCC_COLOR)
+        for scope in ("around", "tail", "full", "range"):
+            with self.subTest(scope=scope):
+                prompt = ai.prompt_for({}, self.path, scope=scope, end=2)
+                self.assertIn("2: " + GCC_PLAIN.strip(), prompt)
+                self.assertNotIn("\x1b", prompt)
+
+    def test_failure_marker_is_kept_after_long_output(self):
+        for extra in (201, 5000):
+            with self.subTest(extra=extra):
+                report = self.write("start\n- Failed -\n" + "Info\n" * extra)
+                self.assertEqual(report["result"], "failed")
+                self.assertEqual(logtools.build_error(report)["line"], 2)
+
+    def test_a_later_step_does_not_hide_a_failed_one(self):
+        report = self.write(STEP.format(1) + "- Failed -\n" + STEP.format(2) + "- Done -\n")
+        self.assertEqual((report["result"], logtools.build_error(report)["line"]), ("failed", 2))
+
+    def test_step_header_can_follow_output_without_a_newline(self):
+        report = self.write(STEP.format(1) + "- Failed -" + STEP.format(2) + "- Done -\n")
+        self.assertEqual(report["result"], "failed")
+        report = self.write(STEP.format(1) + "sample.c(12): error C2065: x" + STEP.format(2) + "- Done -\n")
+        self.assertEqual(report["rootError"]["location"], "sample.c:12")
+
+    def test_retry_inside_one_step_counts_its_last_result(self):
+        report = self.write(STEP.format(1) + "- Failed -\nretry\n- Done -\n" + STEP.format(2) + "ok\n")
+        self.assertEqual(report["result"], "success")
+        self.assertIsNone(logtools.build_error(report))
+
+    def test_ordinary_words_are_not_a_failure(self):
+        for text in ("0 errors\n- Done -\n", "retry after failed download\n", "\x1b[33mERROR: optional key skipped\x1b[0m\n"):
+            with self.subTest(text=text):
+                self.assertIsNone(logtools.build_error(self.write(text)))
 
 
 class TailTests(unittest.TestCase):

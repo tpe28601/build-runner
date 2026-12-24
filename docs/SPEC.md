@@ -108,7 +108,7 @@ Dev-Toolbox 第四個工具：管理多個程式碼資料夾、用可自訂的�
 - 即時 log：前端每秒輪詢 `GET /api/jobs/<id>/log?from=<byte offset>`，只拿新增的部分。
 - 編碼：依序試 UTF-8 → UTF-16（有 BOM 時）→ cp950，無法解碼的字元用替代字元。
 - 快速搜尋按鈕：`error`、`fail`、`warning`，加上自訂關鍵字；顯示筆數，可上一筆／下一筆跳轉，命中處高亮。
-- 自動判讀（沿用 build-log-triage 的規則）：判斷 `- Done -`／`- Failed -`、找第一個根本錯誤（compile／link 優先）、把 `NMAKE U1077`、`error 7000` 歸為連鎖錯誤。結果顯示在 log 上方，點一下跳到該行。
+- 自動判讀（沿用 build-log-triage 的規則）：判斷 `- Done -`／`- Failed -`、找第一個根本錯誤（compile／link 優先）、把 `NMAKE U1077`、`error 7000` 歸為連鎖錯誤。結果顯示在 log 上方，點一下跳到該行。判讀、搜尋與 AI 提示詞共用去掉終端機控制碼的文字（`logtools.plain_lines()`，行號與原始 log 相同），畫面與下載仍是原文。結果標記以步驟為單位：取該步驟最後一個標記，任一步驟為 `- Failed -` 就是失敗，不限距離檔尾多遠。
 - 「AI 分析」：**功能預設關閉**，設定頁「AI 分析設定」的「啟用 AI 分析功能」開關打開後，Log 頁與歷史頁的分析入口才顯示；關閉時 `POST /api/jobs/<id>/ai` 回 409 `AI_DISABLED`（包含預覽與複製）；讀取已儲存結果的 GET API 不受影響（畫面上要等開關重開才看得到入口），進行中的分析不會因關閉而中止。把判讀結果＋選定的 log 範圍（加上 Workspace、branch、指令）組成提示詞，提示詞範本可在設定裡修改。log 範圍下拉：錯誤附近 ±40 行（預設）／尾端 200 行／完整 log（取檔尾，超過時開頭加省略提示）／自訂起訖行號（上限 20000 行）。「預覽提示詞」以 `POST /api/jobs/<id>/ai` 帶 `preview: true` 取回提示詞內容但不送出分析。三種送法，設定裡選預設、按鈕旁的下拉可臨時切換：
   1. **OpenCode**：在該 Workspace 資料夾執行 `opencode run <提示詞>`（opencode 執行檔路徑、要帶的 `--model`／`--agent` 等參數可在設定填），輸出顯示在面板。長提示詞先寫到暫存檔，避免超過命令列長度。
   2. **自訂端點**：OpenAI 相容 API（例如 LiteLLM），設定 base URL、model、API key（key 存在使用者資料夾，畫面上遮罩顯示），用 `/v1/chat/completions` 送出並顯示回答。
