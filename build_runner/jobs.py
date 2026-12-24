@@ -1,5 +1,6 @@
 """Shared job registry, concurrency control, and Windows process lifecycle."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
@@ -13,7 +14,7 @@ import sys
 import time
 from uuid import uuid4
 
-from . import artifacts, history, paramsets, recipes, workspaces
+from . import artifacts, checkout_guard, history, paramsets, recipes, workspaces
 from .paths import ROOT, ToolError, file_lock, read_json, write_json
 
 ACTIVE = {"queued", "running"}
@@ -244,8 +245,62 @@ def job_plan(workspace, recipe, recipe_name, preset, table, overrides, artifact_
     return preview, plan
 
 
+def checkout_risks(plans, *, preview):
+    """Bind forced switches to what they would drop now. Returns (token, warnings).
+
+    The runner checks again right before switching, so this is the permission, not the protection.
+    """
+    warnings, changes = [], {}
+
+    def look(item):
+        row, plan = item
+        path, spec = str(plan["workspacePath"]), plan.get("checkout")
+        if not spec:
+            return None, []
+        found = checkout_guard.approval(path, spec, changes[path]) if spec.get("force") else None
+        blocked = []
+        if preview:
+            resolved = workspaces.resolve_checkout(path, spec["target"])
+            try:
+                blocked = checkout_guard.local_files_in_the_way(path, resolved[1]) if resolved else []
+            except ToolError:
+                if spec.get("force"):
+                    raise
+        return found, blocked
+
+    for _, plan in plans:
+        path = str(plan["workspacePath"])
+        if (plan.get("checkout") or {}).get("force") and path not in changes:
+            changes[path] = checkout_guard.tracked_changes(path)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(look, plans))
+    told = set()
+    for (row, plan), (found, blocked) in zip(plans, results):
+        if found:
+            plan["checkout"] = {**plan["checkout"], "approved": found}
+            key = (row["workspaceId"], bool(found["changes"]) and "changes", str(found["resets"]))
+            if (found["changes"] or found["resets"]) and key not in told:
+                told.add(key)
+                warnings.append({"code": "CHECKOUT_DISCARDS", "workspace": row["workspace"],
+                                 "message": f"強制切換會丟掉 {checkout_guard.describe(found)}。",
+                                 "files": sorted(found["changes"])[:50], "count": len(found["changes"]),
+                                 "resets": found["resets"]})
+        if blocked:
+            warnings.append({"code": "CHECKOUT_UNTRACKED", "workspace": row["workspace"], "target": plan["checkout"]["target"],
+                             "message": f"切換到「{plan['checkout']['target']}」會蓋掉只存在本機的檔案，這個 Job 會停在切換之前："
+                                        f"{checkout_guard.names(blocked)}。",
+                             "files": blocked[:50], "count": len(blocked)})
+    return checkout_guard.token([found for found, _ in results]), warnings
+
+
+def confirm_required(found, token):
+    return ToolError("CHECKOUT_CONFIRM_REQUIRED", f"強制切換會丟掉 {checkout_guard.describe(found)}。請確認後再繼續。", 4,
+                     token=token, changes=sorted(found["changes"])[:50], count=len(found["changes"]), resets=found["resets"])
+
+
 def start(data, workspace, recipe_name, preset=None, *, dry_run=False):
     rows, warnings = start_many(data, [workspace], recipe_name, preset, dry_run=dry_run)
+    rows[0].pop("checkoutToken", None)
     return rows[0], warnings
 
 
@@ -264,7 +319,8 @@ def create_queued_job(data, preview, plan, *, pending=False, queued_at=None):
 
 
 def start_many(data, workspace_rows, recipe_name, preset=None, *, dry_run=False, overrides=None,
-               restrict_values=False, checkouts=None, artifact_rule=None, tweaks=None, artifact_dest=None):
+               restrict_values=False, checkouts=None, artifact_rule=None, tweaks=None, artifact_dest=None,
+               checkout_token=None):
     recipe = recipes.get_recipe(data, recipe_name)
     uses_params = any(isinstance(step, dict) and step.get("enabled") is not False and step.get("useParams")
                       for step in recipe["steps"])
@@ -302,6 +358,9 @@ def start_many(data, workspace_rows, recipe_name, preset=None, *, dry_run=False,
             preview["tweaks"] = tweaks
         if artifact_dest is not None and artifact_rules:
             preview["artifactDest"] = artifact_dest.strip()
+    token, risks = checkout_risks(plans, preview=dry_run)
+    if checkout_token is not None and checkout_token != token:
+        raise ToolError("CHECKOUT_CONFIRM_REQUIRED", "工作樹在檢查之後又有變動，請重新確認強制切換會丟掉的內容。", 4)
     if not dry_run and os.name != "nt":
         raise ToolError("WINDOWS_REQUIRED", "只能在 Windows 上執行 Job。", 5)
 
@@ -322,7 +381,7 @@ def start_many(data, workspace_rows, recipe_name, preset=None, *, dry_run=False,
         return warnings
 
     if dry_run:
-        return [preview for preview, _ in plans], validate(list_jobs(data))
+        return [{**preview, "checkoutToken": token} for preview, _ in plans], [*risks, *validate(list_jobs(data))]
 
     with lock(data):
         limit(data)
@@ -515,12 +574,35 @@ def stop(data, job_id):
         return result
 
 
-def restart(data, job_id):
-    """Re-run the saved plan as a new job; returns (replacement row, warnings)."""
+def restart_checkout(data, row, checkout_token):
+    """The checkout of a repeated job, with a new approval: the old one covered the files of that time."""
+    spec = (read_json(job_dir(data, row["id"]) / "plan.json", {}) or {}).get("checkout")
+    if not spec or row.get("restartedAs"):
+        return spec
+    path = row["workspacePath"]
+    resolved = workspaces.resolve_checkout(path, spec["target"])
+    if resolved:
+        checkout_guard.protect_local_files(path, resolved[1])
+    if not spec.get("force"):
+        return spec
+    found = checkout_guard.approval(path, spec)
+    token = checkout_guard.token([found])
+    if (found["changes"] or found["resets"]) and checkout_token != token:
+        raise confirm_required(found, token)
+    return {**spec, "approved": found}
+
+
+def restart(data, job_id, *, checkout_token=None):
+    """Re-run the saved plan as a new job; returns (replacement row, warnings).
+
+    Raises CHECKOUT_CONFIRM_REQUIRED, with the original job untouched, when a forced
+    switch would drop local work that *checkout_token* does not cover.
+    """
     snapshot = get_job(data, job_id)
     # Read the checkout without blocking other jobs while Git answers.
     git = (workspaces.git_state(snapshot["workspacePath"], include_dirty=False)
            if snapshot["state"] in RESTARTABLE else None)
+    checkout = restart_checkout(data, snapshot, checkout_token)
     with lock(data):
         original = get_job(data, job_id)
         replacement_id = original.get("restartedAs")
@@ -562,6 +644,8 @@ def restart(data, job_id):
                 preview["shortPath"] = plan["shortPath"]
             preview.update(branch=git["branch"], commit=git["commit"], gitCommonDir=git_common,
                            restartedFrom=job_id)
+            if checkout:
+                plan["checkout"] = checkout
             replacement = create_queued_job(data, preview, plan, pending=True)
             replacement_id = replacement["id"]
             original["restartedAs"] = replacement_id

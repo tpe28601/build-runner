@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
-from . import ai, artifacts, delivery, history, jobs, junctions, logtools, packs, paramsets, recipes, schedule, workspaces
+from . import ai, artifacts, checkout_guard, delivery, history, jobs, junctions, logtools, packs, paramsets, recipes, schedule, workspaces
 from .paths import ToolError, config_records, file_lock, named_file, save_config, write_json
 
 
@@ -76,11 +76,16 @@ def checkout_spec(raw):
             "force": bool(raw.get("force"))}
 
 
+def optional_token(body):
+    return string(body, "checkoutToken") if body.get("checkoutToken") is not None else None
+
+
 def tool_error(exc):
     status = 400
     if exc.code.endswith("_NOT_FOUND"):
         status = 404
-    elif exc.code in ("JOB_BUSY", "JOB_NOT_ACTIVE", "WORKSPACE_EXISTS"):
+    elif exc.code in ("JOB_BUSY", "JOB_NOT_ACTIVE", "WORKSPACE_EXISTS", "CHECKOUT_CONFIRM_REQUIRED",
+                      "CHECKOUT_UNTRACKED_CONFLICT", "CHECKOUT_STATE_UNKNOWN"):
         status = 409
     elif exc.exit_code in (1, 5):
         status = 500
@@ -545,6 +550,7 @@ class Api:
                 kind, value = ("ref", branch) if branch in refs else workspaces.resolve_checkout(path, branch) or (None, None)
                 if kind is None:
                     raise ToolError("INVALID_BRANCH", "請選擇列出的 local 或 remote branch，或輸入本機已存在的 commit SHA。")
+                checkout_guard.protect_local_files(path, value)
                 if kind == "sha":
                     # Detached checkout of a commit that no listed ref points at.
                     if force:
@@ -556,7 +562,8 @@ class Api:
                         # checkout -f is the only command that gets past Git's sequencer
                         # guard ("cannot switch branch while reverting"); switch
                         # --discard-changes is still refused. It discards tracked edits
-                        # and cancels revert/cherry-pick/merge (untracked files remain).
+                        # and cancels revert/cherry-pick/merge (untracked files in
+                        # the way were ruled out above, the others remain).
                         # No `--` separator: checkout reads arguments after it as pathspecs.
                         workspaces.git(path, "checkout", "-f", value.removeprefix("refs/heads/"),
                                        required=True, timeout=600)
@@ -773,8 +780,10 @@ class Api:
                                            dry_run=preview,
                                            overrides=body.get("params"), checkouts=specs or None,
                                            artifact_rule=artifact_rule, tweaks=body.get("tweaks"),
-                                           artifact_dest=artifact_dest)
-        return ok(result, 200 if preview else 201, warnings=warnings)
+                                           artifact_dest=artifact_dest,
+                                           checkout_token=optional_token(body))
+        extra = {"checkoutToken": [row.pop("checkoutToken") for row in result][0]} if preview else {}
+        return ok(result, 200 if preview else 201, warnings=warnings, **extra)
 
     def job_route(self, method, job_id, action, query, body):
         row = jobs.get_job(self.data, job_id)
@@ -819,7 +828,7 @@ class Api:
             return ok(jobs.stop(self.data, job_id))
         if method == "POST" and action == "restart":
             confirm(body)
-            row, warnings = jobs.restart(self.data, job_id)
+            row, warnings = jobs.restart(self.data, job_id, checkout_token=optional_token(body))
             return ok(row, 201, warnings=warnings)
         if method == "POST" and action == "open":
             outputs = row.get("artifacts") or []

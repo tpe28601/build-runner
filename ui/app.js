@@ -142,6 +142,7 @@ async function api(path, method = "GET", body = {}) {
   if (!response.ok) {
     const error = new Error(data.error?.message || "請求失敗");
     error.code = data.error?.code;
+    error.detail = data.error?.detail;
     throw error;
   }
   return data;
@@ -270,6 +271,30 @@ function updateLogJobControls() {
   }
 }
 
+// A forced switch drops local edits, so repeating such a Job asks again with the
+// files as they are now. The original Job keeps running until that is agreed.
+async function sendJobAction(row, action) {
+  let checkoutToken;
+  for (;;) {
+    try {
+      return await api("/jobs/" + row.id + "/" + action, "POST", { confirm: true, checkoutToken });
+    } catch (error) {
+      if (error.code !== "CHECKOUT_CONFIRM_REQUIRED" || !error.detail?.token) throw error;
+      const { changes, count, resets, token } = error.detail;
+      const more = count > changes.length ? "\n…等 " + count + " 個" : "";
+      if (!await ask("這個 Job 會強制切換版本，以下內容會被丟棄且無法復原：\n" +
+          (count ? "\n未提交的修改：\n" + changes.join("\n") + more + "\n" : "") +
+          (resets ? "\n本機分支「" + resets.branch + "」還沒推送的 commit\n" : "") +
+          "\n要丟棄並重新建置嗎？", true)) return null;
+      checkoutToken = token;
+    }
+  }
+}
+
+function dirtyNote(row) {
+  return row.dirty === true ? "含未提交的修改" : row.dirty === null && row.commit ? "無法確認有沒有未提交的修改" : "";
+}
+
 async function controlJob(row, action) {
   const restarting = action === "restart";
   if (!row || pendingJobActions.has(row.id)) return;
@@ -283,7 +308,9 @@ async function controlJob(row, action) {
   pendingJobActions.add(row.id);
   updateLogJobControls();
   try {
-    const { result, warnings } = await api("/jobs/" + row.id + "/" + action, "POST", { confirm: true });
+    const response = await sendJobAction(row, action);
+    if (!response) return;
+    const { result, warnings } = response;
     await syncJobs();
     if (restarting) {
       openLog(result.id);
@@ -371,7 +398,7 @@ function jobCard(row) {
   const head = element("div", "row");
   head.append(badge(row.state), element("h2", "job-title", row.workspace));
   const details = element("p", "tb-muted tb-small",
-    [row.recipe, row.checkoutTarget && ("目標 " + row.checkoutTarget), row.branch, row.commit].filter(Boolean).join(" · "));
+    [row.recipe, row.checkoutTarget && ("目標 " + row.checkoutTarget), row.branch, row.commit, dirtyNote(row)].filter(Boolean).join(" · "));
   const step = element("p", "tb-small", row.step ? "步驟 · " + row.step : "等待排程");
   const foot = element("div", "row");
   const elapsed = element("span", "tb-muted tb-small");
@@ -566,6 +593,7 @@ function renderJobHead() {
   $("jd-title").textContent = job ? job.workspace + " · " + job.recipe : "選一個 Job";
   $("jd-sub").textContent = job ? [
     job.branch && job.branch + (job.commit ? " · " + job.commit : ""),
+    dirtyNote(job),
     job.startedAt && "開始 " + timeLabel(job.startedAt),
     job.endedAt && "耗時 " + duration(jobSeconds(job)),
     tweakSummary(job),
@@ -1046,7 +1074,8 @@ listen($("commit-pick-close"), "click", () => $("commit-pick").close());
 listen($("build-force"), "change", async () => {
   if ($("build-force").checked && !await ask(
       "強制切樹會以 git switch -f 切換，工作區中「未提交的追蹤檔案變更」將被丟棄且無法復原"
-    + "（untracked 檔案保留）。\n"
+    + "。Build 頁底部會列出是哪些檔案；開始後又有新的修改，Job 會停下來，不會丟掉它們。\n"
+    + "只存在本機、會被目標版本蓋掉的檔案一律不動：Job 會停在切換之前，並列出檔名。\n"
     + "若選的是遠端分支且本機已有同名分支，本機分支會被重置到遠端最新（多出的本機 commit 可經 reflog 找回）。\n\n"
     + "確定允許 Runner 在建置前強制切換？")) {
     $("build-force").checked = false;

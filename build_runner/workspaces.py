@@ -221,19 +221,24 @@ def git_state(path, include_dirty=True):
     }
 
 
+def is_dirty(path, timeout=120):
+    """Whether the folder has uncommitted changes or new files. None means unknown, never clean."""
+    changes = git(path, "--no-optional-locks", "status", "--porcelain", timeout=timeout)
+    return None if changes is None else bool(changes)
+
+
 def source_state(path, timeout=120):
     """What a build is about to read, for its manifest. None means unknown, never clean."""
     commit = git(path, "rev-parse", "HEAD", timeout=timeout)
     if commit is None:
         return {"commit": None, "branch": None, "detached": None, "dirty": None, "submodules": None}
     branch = git(path, "symbolic-ref", "--quiet", "--short", "HEAD", timeout=timeout)
-    changes = git(path, "--no-optional-locks", "status", "--porcelain", timeout=timeout)
     listing = git(path, "submodule", "status", "--recursive", timeout=timeout)
     submodules = None if listing is None else [
         {"path": match[3], "commit": match[2], "matches": match[1] == " "}
         for match in re.finditer(r"^([ +\-U])([0-9a-f]+) (.+?)(?: \([^()]*\))?$", listing, re.M)]
     return {"commit": commit, "branch": branch, "detached": branch is None,
-            "dirty": None if changes is None else bool(changes), "submodules": submodules}
+            "dirty": is_dirty(path, timeout), "submodules": submodules}
 
 
 def dirty_flags(data):

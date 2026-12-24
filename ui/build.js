@@ -456,7 +456,8 @@ function dockStatus(tone, text) {
   status.replaceChildren(...(text ? [element("span", "tb-dot tb-dot--" + tone), element("span", "", text)] : []));
 }
 
-const warningText = (code) => code === "SHARED_GIT_DIR" ? "有 Workspace 共用同一個 Git repo"
+const warningText = ({ code, message }) => code.startsWith("CHECKOUT_") ? message
+  : code === "SHARED_GIT_DIR" ? "有 Workspace 共用同一個 Git repo"
   : code === "QUEUE_SAME_WORKSPACE" ? "同一資料夾已有 Job，會排在後面依序執行" : "有 Job 使用相同的資料夾";
 
 function renderDock() {
@@ -494,6 +495,7 @@ function scheduleCheck() {
   }
   build.checkKey = key;
   build.checkWarnings = [];
+  build.checkoutToken = undefined;
   build.checkError = "";
   build.confirmed = "";
   dockStatus("busy", "檢查中…");
@@ -501,8 +503,9 @@ function scheduleCheck() {
   build.checkTimer = setTimeout(async () => {
     const seq = ++build.checkSeq;
     try {
-      const { warnings } = await api("/jobs/check", "POST", body);
+      const { warnings, checkoutToken } = await api("/jobs/check", "POST", body);
       if (seq !== build.checkSeq) return;
+      build.checkoutToken = checkoutToken;
       build.checkWarnings = warnings || [];
     } catch (error) {
       if (seq !== build.checkSeq) return;
@@ -518,7 +521,7 @@ const blockingWarnings = () => build.checkWarnings.filter((warning) => warning.c
 function showCheck() {
   const blocking = blockingWarnings();
   if (build.checkError) dockStatus("danger", build.checkError);
-  else if (build.checkWarnings.length) dockStatus("warn", [...new Set(build.checkWarnings.map((warning) => warningText(warning.code)))].join("；"));
+  else if (build.checkWarnings.length) dockStatus("warn", [...new Set(build.checkWarnings.map(warningText))].join("；"));
   else dockStatus("ok", "沒有衝突");
   $("start-build").disabled = !!build.checkError;
   $("start-text").textContent = blocking.length && build.confirmed !== build.checkKey ? "仍要開始" : "開始 Build";
@@ -559,7 +562,9 @@ listen($("start-build"), "click", async () => {
     build.checkKey = key;
     clearTimeout(build.checkTimer);
     try {
-      build.checkWarnings = (await api("/jobs/check", "POST", body)).warnings || [];
+      const { warnings, checkoutToken } = await api("/jobs/check", "POST", body);
+      build.checkWarnings = warnings || [];
+      build.checkoutToken = checkoutToken;
       build.checkError = "";
     } catch (error) {
       build.checkError = error.message;
@@ -575,7 +580,16 @@ listen($("start-build"), "click", async () => {
     announce("請確認底部的警告，再按一次「仍要開始」。", true);
     return;
   }
-  const { result } = await api("/jobs", "POST", body);
+  let result;
+  try {
+    ({ result } = await api("/jobs", "POST", { ...body, checkoutToken: build.checkoutToken }));
+  } catch (error) {
+    if (error.code === "CHECKOUT_CONFIRM_REQUIRED") {
+      build.checkKey = "";   // the files changed since the check: show them again and ask again
+      scheduleCheck();
+    }
+    throw error;
+  }
   const lastMap = readJson(LAST_RECIPE_KEY, {});
   for (const id of selected) lastMap[id] = build.recipeId;
   writeJson(LAST_RECIPE_KEY, lastMap);

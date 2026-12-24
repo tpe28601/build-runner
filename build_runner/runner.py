@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import time
 
-from . import console, delivery, jobs, junctions, logtools, prompts, recipes, workspaces
+from . import checkout_guard, console, delivery, jobs, junctions, logtools, prompts, recipes, workspaces
 from .paths import data_dir, read_json
 
 
@@ -214,16 +214,19 @@ def run_checkout(path, spec, log):
                              f"本機找不到「{target}」；請確認 branch 或 commit SHA（或改用「先 fetch origin」）。")
     kind, value = resolved
     checkout_note(log, f"Checkout {target} → {'commit ' + value[:12] if kind == 'sha' else value}")
-    # git switch -f: drop conflicting uncommitted tracked changes (untracked
-    # files survive). Only used when the job's checkout spec carries force,
-    # which the UI gates behind an explicit confirm dialog.
+    # git switch -f drops uncommitted tracked changes and replaces untracked
+    # files in its way, and even a plain switch replaces ignored ones. So stop
+    # for files only this folder has, and drop only edits that were agreed to.
     force = bool(spec.get("force"))
+    checkout_guard.protect_local_files(path, value)
     if force:
-        checkout_note(log, "強制切樹（-f）：未提交的追蹤檔案變更將被丟棄（untracked 檔保留）。")
+        checkout_guard.verify(path, spec)
+        checkout_note(log, "強制切樹（-f）：丟棄確認過的未提交修改。")
+    flags = ("-f", "--no-recurse-submodules") if force else ()   # -f must not reach into submodules
     if kind == "sha":
-        workspaces.git(path, "switch", *(("-f",) if force else ()), "--detach", value, required=True, timeout=600)
+        workspaces.git(path, "switch", *flags, "--detach", value, required=True, timeout=600)
     elif value.startswith("refs/heads/"):
-        workspaces.git(path, "switch", *(("-f",) if force else ()), "--", value.removeprefix("refs/heads/"),
+        workspaces.git(path, "switch", *flags, "--", value.removeprefix("refs/heads/"),
                        required=True, timeout=600)
     else:
         # Remote branch: make a local branch of the same name track it. Plain
@@ -238,7 +241,7 @@ def run_checkout(path, spec, log):
         local_name = remote_ref.split("/", 1)[1]        # remote names contain no "/"
         if force:
             checkout_note(log, f"強制（-C -f）：本機 branch「{local_name}」若已存在，將重置到遠端最新。")
-            workspaces.git(path, "switch", "-C", local_name, "-f", "--track", "--",
+            workspaces.git(path, "switch", "-C", local_name, *flags, "--track", "--",
                            remote_ref, required=True, timeout=600)
         elif workspaces.git(path, "show-ref", "--verify", "--quiet", "refs/heads/" + local_name) is not None:
             raise jobs.ToolError(
@@ -247,7 +250,7 @@ def run_checkout(path, spec, log):
                 "請改選本機分支，或勾「強制切樹」以遠端最新版本重置本機 branch（本機多出的 commit 可經 reflog 找回）。")
         else:
             workspaces.git(path, "switch", "--track", "--", remote_ref, required=True, timeout=600)
-    if spec.get("submodule"):
+    if spec.get("submodule") or (force and workspaces.git(path, "config", "--type=bool", "submodule.recurse") == "true"):
         checkout_note(log, "git submodule update --init --recursive …")
         workspaces.git(path, "submodule", "update", "--init", "--recursive", required=True, timeout=1800)
     checkout_note(log, "Checkout 完成，開始執行建置步驟。")
@@ -309,7 +312,13 @@ def run(data, job_id):
             with jobs.lock(data):
                 jobs.save(data, row)
             begun = delivery.begin(folder, plan, row)
-            deadline = time.monotonic() + plan["timeoutSec"]
+            row["dirty"] = begun["source"]["dirty"]
+        elif git["commit"]:
+            row["dirty"] = workspaces.is_dirty(plan["workspacePath"])
+        if row.get("dirty"):
+            with log_path.open("ab", buffering=0) as log:
+                checkout_note(log, "工作樹有未提交的修改，這次建置會用到它們。")
+        deadline = time.monotonic() + plan["timeoutSec"]
         # Give the step an attachable console for raw-key prompts without showing a window.
         startup = subprocess.STARTUPINFO()
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
