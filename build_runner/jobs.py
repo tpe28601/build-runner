@@ -302,7 +302,7 @@ def job_plan(workspace, recipe, recipe_name, preset, table, overrides, artifact_
         "branch": git["branch"],
         "commit": git["commit"],
         "gitCommonDir": git["gitCommonDir"],
-        "gitUnknown": git["gitUnknown"],
+        "gitUnknown": repo_unknown(git),
         "checkoutTarget": (checkout or {}).get("target"),
         "params": plan["params"],
     }
