@@ -283,7 +283,7 @@ async function sendJobAction(row, action) {
       if (error.code !== "CHECKOUT_CONFIRM_REQUIRED" || !error.detail?.token) throw error;
       const { changes, count, resets, token } = error.detail;
       const more = count > changes.length ? "\n…等 " + count + " 個" : "";
-      if (!await ask("這個 Job 會強制切換版本，以下內容會被丟棄且無法復原：\n" +
+      if (!await ask("這個 Job 會強制切換版本，以下內容會被丟棄：\n" +
           (count ? "\n未提交的修改：\n" + changes.join("\n") + more + "\n" : "") +
           (resets ? "\n本機分支「" + resets.branch + "」還沒推送的 commit\n" : "") +
           "\n要丟棄並重新建置嗎？", true)) return null;
@@ -1072,10 +1072,10 @@ listen($("build-pick"), "click", async () => {
 listen($("commit-filter"), "input", renderBranchTable);
 listen($("commit-pick-clear"), "click", () => { buildQueue = []; renderQueues(); });
 listen($("commit-pick-close"), "click", () => $("commit-pick").close());
-// 勾「強制切樹」前必須確認：git switch -f 會丟棄未提交的追蹤檔案變更。
+// 勾「強制切樹」前必須確認：會丟棄未提交的追蹤檔案變更。
 listen($("build-force"), "change", async () => {
   if ($("build-force").checked && !await ask(
-      "強制切樹會以 git switch -f 切換，工作區中「未提交的追蹤檔案變更」將被丟棄且無法復原"
+      "強制切樹會丟棄工作區中「未提交的追蹤檔案變更」"
     + "。Build 頁底部會列出是哪些檔案；開始後又有新的修改，Job 會停下來，不會丟掉它們。\n"
     + "只存在本機、會被目標版本蓋掉的檔案一律不動：Job 會停在切換之前，並列出檔名。\n"
     + "若選的是遠端分支且本機已有同名分支，本機分支會被重置到遠端最新（多出的本機 commit 可經 reflog 找回）。\n\n"

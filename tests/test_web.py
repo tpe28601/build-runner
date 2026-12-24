@@ -401,8 +401,12 @@ class WebTests(unittest.TestCase):
         # locale-independent proof the switch was refused: nothing moved.
         self.assertEqual(workspace_row()["branch"], "sample-other")
         self.assertEqual(workspace_row()["gitOperation"], "revert")
-        forced = git_task({"action": "checkout", "branch": "refs/heads/sample-third",
-                           "force": True, "confirm": True}, "success")
+        asked = git_task({"action": "checkout", "branch": "refs/heads/sample-third",
+                          "force": True, "confirm": True}, "failed")["error"]
+        self.assertEqual((asked["code"], asked["detail"]["changes"]), ("CHECKOUT_CONFIRM_REQUIRED", ["note.txt"]))
+        self.assertEqual(workspace_row()["gitOperation"], "revert")
+        forced = git_task({"action": "checkout", "branch": "refs/heads/sample-third", "force": True, "confirm": True,
+                           "checkoutToken": asked["detail"]["token"]}, "success")
         self.assertEqual(forced["workspace"]["branch"], "sample-third")
         self.assertIsNone(workspace_row()["gitOperation"])
         self.assertFalse((linked / "note.txt").exists())
@@ -646,8 +650,10 @@ class WebTests(unittest.TestCase):
         self.assertIn("Checkout second", blocked_log)
         self.assertNotIn("- Done -", blocked_log)
         self.assertEqual(repo_git("branch", "--show-current"), "main")
-        forced = self.api("POST", "/api/jobs", {"workspaceIds": [row["id"]], "recipe": "Queue quick",
-                                                "checkout": {"target": "second", "force": True}}, code=201)["result"][0]
+        force = {"workspaceIds": [row["id"]], "recipe": "Queue quick", "checkout": {"target": "second", "force": True}}
+        asked = self.api("POST", "/api/jobs", force, code=409)["error"]
+        self.assertEqual(asked["code"], "CHECKOUT_CONFIRM_REQUIRED")
+        forced = self.api("POST", "/api/jobs", {**force, "checkoutToken": asked["detail"]["token"]}, code=201)["result"][0]
         forced_done = final(forced["id"])
         self.assertEqual(forced_done["state"], "success", forced_done)
         self.assertEqual(forced_done["branch"], "second")
@@ -674,9 +680,11 @@ class WebTests(unittest.TestCase):
         self.assertIn("強制切樹", conflict_done["message"] or "")
         self.assertEqual(repo_git("branch", "--show-current"), "main")
         self.assertNotEqual(repo_git("rev-parse", "second"), repo_git("rev-parse", "origin/second"))
-        reset = self.api("POST", "/api/jobs", {"workspaceIds": [row["id"]], "recipe": "Queue quick",
-                                               "checkout": {"target": "refs/remotes/origin/second",
-                                                            "force": True}}, code=201)["result"][0]
+        force = {"workspaceIds": [row["id"]], "recipe": "Queue quick",
+                 "checkout": {"target": "refs/remotes/origin/second", "force": True}}
+        asked = self.api("POST", "/api/jobs", force, code=409)["error"]   # the local commit was never pushed
+        self.assertEqual(asked["detail"]["resets"]["branch"], "second")
+        reset = self.api("POST", "/api/jobs", {**force, "checkoutToken": asked["detail"]["token"]}, code=201)["result"][0]
         reset_done = final(reset["id"])
         self.assertEqual(reset_done["state"], "success", reset_done)
         self.assertEqual(reset_done["branch"], "second")

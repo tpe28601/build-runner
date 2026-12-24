@@ -214,20 +214,26 @@ def run_checkout(path, spec, log):
                              f"本機找不到「{target}」；請確認 branch 或 commit SHA（或改用「先 fetch origin」）。")
     kind, value = resolved
     checkout_note(log, f"Checkout {target} → {'commit ' + value[:12] if kind == 'sha' else value}")
-    # git switch -f drops uncommitted tracked changes and replaces untracked
-    # files in its way, and even a plain switch replaces ignored ones. So stop
-    # for files only this folder has, and drop only edits that were agreed to.
+    # Stop for files only this folder has and drop only edits that were agreed
+    # to. Git gets no -f, so it still refuses when a file changes after the checks.
     force = bool(spec.get("force"))
-    checkout_guard.protect_local_files(path, value)
+    submodules = checkout_guard.updates_submodules(path, spec)
+    checkout_guard.protect(path, value, spec, fetch=True)
+    found = {}
     if force:
-        checkout_guard.verify(path, spec)
-        checkout_note(log, "強制切樹（-f）：丟棄確認過的未提交修改。")
-    flags = ("-f", "--no-recurse-submodules") if force else ()   # -f must not reach into submodules
+        found = checkout_guard.verify(path, spec)
+        if found:
+            checkout_note(log, "強制切樹：丟棄確認過的未提交修改。")
+
+    def switch(*args):
+        checkout_guard.drop_and_switch(
+            path, found, lambda: workspaces.git(path, "switch", "--no-recurse-submodules", "--no-overwrite-ignore", *args,
+                                                required=True, timeout=600), lambda text: checkout_note(log, text))
+
     if kind == "sha":
-        workspaces.git(path, "switch", *flags, "--detach", value, required=True, timeout=600)
+        switch("--detach", value)
     elif value.startswith("refs/heads/"):
-        workspaces.git(path, "switch", *flags, "--", value.removeprefix("refs/heads/"),
-                       required=True, timeout=600)
+        switch("--", value.removeprefix("refs/heads/"))
     else:
         # Remote branch: make a local branch of the same name track it. Plain
         # --track dies with "a branch named ... already exists" when that local
@@ -240,18 +246,18 @@ def run_checkout(path, spec, log):
                                  f"遠端分支「{remote_ref}」格式異常，無法解析 remote 名稱。")
         local_name = remote_ref.split("/", 1)[1]        # remote names contain no "/"
         if force:
-            checkout_note(log, f"強制（-C -f）：本機 branch「{local_name}」若已存在，將重置到遠端最新。")
-            workspaces.git(path, "switch", "-C", local_name, *flags, "--track", "--",
-                           remote_ref, required=True, timeout=600)
+            checkout_note(log, f"強制（-C）：本機 branch「{local_name}」若已存在，將重置到遠端最新。")
+            switch("-C", local_name, "--track", "--", remote_ref)
         elif workspaces.git(path, "show-ref", "--verify", "--quiet", "refs/heads/" + local_name) is not None:
             raise jobs.ToolError(
                 "CHECKOUT_BRANCH_EXISTS",
                 f"本機已存在 branch「{local_name}」，內容可能與遠端不同，Job 不覆寫它。"
                 "請改選本機分支，或勾「強制切樹」以遠端最新版本重置本機 branch（本機多出的 commit 可經 reflog 找回）。")
         else:
-            workspaces.git(path, "switch", "--track", "--", remote_ref, required=True, timeout=600)
-    if spec.get("submodule") or (force and workspaces.git(path, "config", "--type=bool", "submodule.recurse") == "true"):
+            switch("--track", "--", remote_ref)
+    if submodules:
         checkout_note(log, "git submodule update --init --recursive …")
+        checkout_guard.protect_submodules(path)
         workspaces.git(path, "submodule", "update", "--init", "--recursive", required=True, timeout=1800)
     checkout_note(log, "Checkout 完成，開始執行建置步驟。")
 

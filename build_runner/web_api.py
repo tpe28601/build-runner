@@ -488,6 +488,7 @@ class Api:
             raise HttpError(400, "INVALID_GIT_ACTION", "無效的 Git 操作。")
         branch = string(body, "branch") if action == "checkout" else None
         force = action == "checkout" and bool(body.get("force"))
+        token = optional_token(body)
         if action != "refresh":
             confirm(body)
         with self.mutations:
@@ -500,18 +501,18 @@ class Api:
             self.git_busy = action
         # Submodule updates can run for many minutes; a non-daemon thread would
         # keep the server from shutting down. Refresh is short and read-only.
-        threading.Thread(target=self.run_git, args=(task_id, workspace, action, branch, force),
+        threading.Thread(target=self.run_git, args=(task_id, workspace, action, branch, force, token),
                          daemon=action in ("refresh", "submodule")).start()
         return ok(self.git_tasks[task_id].copy(), 202)
 
-    def run_git(self, task_id, workspace, action, branch, force=False):
+    def run_git(self, task_id, workspace, action, branch, force=False, token=None):
         path = workspace["path"]
         outcome = {"id": task_id}
         try:
             git = workspaces.git_state(path, include_dirty=False)
             refs = git_refs(path) if git["gitCommonDir"] else []
             if action != "refresh":
-                self.mutate_git(path, git["gitCommonDir"], action, branch, refs, force)
+                self.mutate_git(path, git["gitCommonDir"], action, branch, refs, force, token)
             outcome.update(state="success", workspace={**workspace, **workspaces.git_state(path)}, branches=refs)
             if action == "checkout" and git["gitCommonDir"]:
                 # Probe registered submodules so the UI can skip the post-checkout
@@ -529,7 +530,7 @@ class Api:
                 self.git_tasks[task_id] = outcome
                 self.git_busy = None
 
-    def mutate_git(self, path, common, action, branch, refs, force=False):
+    def mutate_git(self, path, common, action, branch, refs, force=False, token=None):
         with file_lock(jobs.git_lock_path(self.data)):
             # Synchronize with a build submission that passed validation just
             # before this Git operation acquired its reservation.
@@ -545,38 +546,33 @@ class Api:
                 workspaces.git(path, "pull", "--ff-only", required=True, timeout=120)
             elif action == "submodule":
                 # 切分支後同步子模組到該分支記錄的 commit；大型 repo 慢，給 30 分鐘
+                checkout_guard.protect_submodules(path)
                 workspaces.git(path, "submodule", "update", "--init", "--recursive", required=True, timeout=1800)
             else:
                 kind, value = ("ref", branch) if branch in refs else workspaces.resolve_checkout(path, branch) or (None, None)
                 if kind is None:
                     raise ToolError("INVALID_BRANCH", "請選擇列出的 local 或 remote branch，或輸入本機已存在的 commit SHA。")
-                checkout_guard.protect_local_files(path, value)
-                if kind == "sha":
-                    # Detached checkout of a commit that no listed ref points at.
-                    if force:
-                        workspaces.git(path, "checkout", "-f", "--detach", value, required=True, timeout=600)
-                    else:
-                        workspaces.git(path, "switch", "--detach", value, required=True, timeout=600)
-                elif value.startswith("refs/heads/"):
-                    if force:
-                        # checkout -f is the only command that gets past Git's sequencer
-                        # guard ("cannot switch branch while reverting"); switch
-                        # --discard-changes is still refused. It discards tracked edits
-                        # and cancels revert/cherry-pick/merge (untracked files in
-                        # the way were ruled out above, the others remain).
-                        # No `--` separator: checkout reads arguments after it as pathspecs.
-                        workspaces.git(path, "checkout", "-f", value.removeprefix("refs/heads/"),
-                                       required=True, timeout=600)
-                    else:
-                        # 600s: monorepo checkouts switch slowly; the 10s default was tight.
-                        workspaces.git(path, "switch", "--", value.removeprefix("refs/heads/"),
-                                       required=True, timeout=600)
-                elif force:
-                    workspaces.git(path, "checkout", "-f", "--track", value.removeprefix("refs/remotes/"),
-                                   required=True, timeout=600)
-                else:
-                    workspaces.git(path, "switch", "--track", "--", value.removeprefix("refs/remotes/"),
-                                   required=True, timeout=600)
+                spec = {"target": value, "force": force}
+                checkout_guard.protect(path, value, spec, fetch=True)
+                found, command = {}, ["switch", "--no-overwrite-ignore"]
+                if force:
+                    asked = {**checkout_guard.approval(path, spec), "resets": None}   # no local branch is reset here
+                    current = checkout_guard.token([asked])
+                    if asked["changes"] and token != current:
+                        raise jobs.confirm_required(asked, current)
+                    found = checkout_guard.verify(path, {**spec, "approved": checkout_guard.approval(path, spec, asked["changes"])})
+                    # checkout -f is the only command that gets past Git's sequencer
+                    # guard ("cannot switch branch while reverting") and cancels a
+                    # revert, cherry-pick or merge. Without one of those Git gets no
+                    # -f, so it still refuses when a file changes after the checks.
+                    busy = workspaces.git_state(path, include_dirty=False)["gitOperation"]
+                    command = ["checkout", "-f" if busy else "--no-overwrite-ignore"]
+                # 600s: monorepo checkouts switch slowly; the 10s default was tight.
+                # No `--` separator: checkout reads arguments after it as pathspecs.
+                args = (["--detach", value] if kind == "sha" else [value.removeprefix("refs/heads/")]
+                        if value.startswith("refs/heads/") else ["--track", value.removeprefix("refs/remotes/")])
+                checkout_guard.drop_and_switch(
+                    path, found, lambda: workspaces.git(path, *command, *args, required=True, timeout=600))
 
     def recipe_route(self, method, body):
         if method == "GET":

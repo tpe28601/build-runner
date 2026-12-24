@@ -282,7 +282,7 @@ def job_plan(workspace, recipe, recipe_name, preset, table, overrides, artifact_
 
 
 def checkout_risks(plans, *, preview):
-    """Bind forced switches to what they would drop now. Returns (token, warnings).
+    """Bind forced switches to what they would drop now. Returns (token, warnings, what would be dropped or None).
 
     The runner checks again right before switching, so this is the permission, not the protection.
     """
@@ -298,7 +298,7 @@ def checkout_risks(plans, *, preview):
         if preview:
             resolved = workspaces.resolve_checkout(path, spec["target"])
             try:
-                blocked = checkout_guard.local_files_in_the_way(path, resolved[1]) if resolved else []
+                blocked = checkout_guard.files_in_the_way(path, resolved[1], spec) if resolved else []
             except ToolError:
                 if spec.get("force"):
                     raise
@@ -326,7 +326,10 @@ def checkout_risks(plans, *, preview):
                              "message": f"切換到「{plan['checkout']['target']}」會蓋掉只存在本機的檔案，這個 Job 會停在切換之前："
                                         f"{checkout_guard.names(blocked)}。",
                              "files": blocked[:50], "count": len(blocked)})
-    return checkout_guard.token([found for found, _ in results]), warnings
+    drops = [found for found, _ in results if found and (found["changes"] or found["resets"])]
+    dropped = {"changes": {name: mark for found in drops for name, mark in found["changes"].items()},
+               "resets": next((found["resets"] for found in drops if found["resets"]), None)} if drops else None
+    return checkout_guard.token([found for found, _ in results]), warnings, dropped
 
 
 def confirm_required(found, token):
@@ -423,9 +426,9 @@ def start_many(data, workspace_rows, recipe_name, preset=None, *, dry_run=False,
             preview["tweaks"] = tweaks
         if artifact_dest is not None and artifact_rules:
             preview["artifactDest"] = artifact_dest.strip()
-    token, risks = checkout_risks(plans, preview=dry_run)
-    if checkout_token is not None and checkout_token != token:
-        raise ToolError("CHECKOUT_CONFIRM_REQUIRED", "工作樹在檢查之後又有變動，請重新確認強制切換會丟掉的內容。", 4)
+    token, risks, dropped = checkout_risks(plans, preview=dry_run)
+    if dropped and not dry_run and checkout_token != token:
+        raise confirm_required(dropped, token)
     if not dry_run and os.name != "nt":
         raise ToolError("WINDOWS_REQUIRED", "只能在 Windows 上執行 Job。", 5)
 
@@ -659,7 +662,7 @@ def restart_checkout(data, row, checkout_token):
     path = row["workspacePath"]
     resolved = workspaces.resolve_checkout(path, spec["target"])
     if resolved:
-        checkout_guard.protect_local_files(path, resolved[1])
+        checkout_guard.protect(path, resolved[1], spec)
     if not spec.get("force"):
         return spec
     found = checkout_guard.approval(path, spec)
