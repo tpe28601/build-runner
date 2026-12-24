@@ -179,7 +179,7 @@ Dev-Toolbox 第四個工具：管理多個程式碼資料夾、用可自訂的�
 | `list_workspaces` | 列出 Workspace 和狀態 |
 | `list_recipes` | 列出 Recipe、參數表、preset |
 | `describe_params` | 列出某參數表的參數與說明 |
-| `start_build` | 用既有 Workspace＋Recipe（可帶 preset 或參數）開始 Job，回傳 jobId |
+| `start_build` | 用既有 Workspace＋Recipe（可帶 preset、參數與 `requestId`）開始 Job，回傳 jobId |
 | `get_job` | Job 狀態 |
 | `read_log` | 讀 log 的某一段（tail N 行或行號範圍），單次上限 400 行 |
 | `search_log` | 在 log 搜尋關鍵字或規則，回傳行號與片段 |
@@ -197,7 +197,7 @@ Dev-Toolbox 第四個工具：管理多個程式碼資料夾、用可自訂的�
 | command | 作用 |
 | --- | --- |
 | `workspaces` | 列出 Workspace |
-| `run --workspace <名稱> --recipe <名稱> [--preset <名稱>] [--wait]` | 開始 build；`--wait` 等到結束並以結果決定 exit code |
+| `run --workspace <名稱> --recipe <名稱> [--preset <名稱>] [--request-id <ID>] [--wait]` | 開始 build；同一個 `--request-id` 重送會拿到原本的 Job；`--wait` 等到結束並以結果決定 exit code |
 | `jobs` / `status <jobId>` | 列出 Job／查狀態 |
 | `stop <jobId>` | 停止 |
 | `triage <jobId 或 log 檔>` | 判讀 log |
@@ -221,7 +221,7 @@ exit code 照 TOOL-SPEC（0 成功、1 失敗、3 參數錯、4 取消、5 環�
 | `GET/POST/DELETE /api/artifact-rules`、`POST /api/artifact-rules/preview` | 產出物規則（GET 第一筆為唯讀內建 `@builtin:bios-rom-package`） |
 | `GET /api/packs/inventory`、`POST /api/packs/export`、`POST /api/packs/preview`、`POST /api/packs/import` | 設定包：列出可匯出項目、匯出（回傳 JSON 內容與檔名）、預覽匯入計畫（`decisions` 為 `{ "<section>:<名稱>": "overwrite|rename|skip" }`）、寫入（需 `confirm: true`，覆蓋前備份到 `backups\`） |
 | `POST /api/jobs/check` | 建立前檢查，回傳警告清單（同資料夾已有 ACTIVE Job → `QUEUE_SAME_WORKSPACE`：會排隊依序執行，不拒絕） |
-| `POST /api/jobs` | 建立 Job（可多個 Workspace）；選填 `checkout: { target, fetch, submodule, force }` 或 `checkouts: [...] × 1..30`（多目標佇列，陣列順序＝建置順序），Runner 建置前先切到該 branch／SHA 並更新 submodule（force 時 `git switch -f` 丟棄已同意的未提交修改），preview 每筆 plan 含 `checkoutTarget` |
+| `POST /api/jobs` | 建立 Job（可多個 Workspace）；選填 `checkout: { target, fetch, submodule, force }` 或 `checkouts: [...] × 1..30`（多目標佇列，陣列順序＝建置順序），Runner 建置前先切到該 branch／SHA 並更新 submodule（force 時 `git switch -f` 丟棄已同意的未提交修改）。選填 `requestId`（1–128 個英數字或 `._:-`）：相同 ID、相同內容回 200、原本那批 Job 與 `REQUEST_REPLAYED` 警告，內容不同回 409 `REQUEST_ID_CONFLICT`，紀錄保留 7 天。整批先寫成 `status.pending.json`，再以 `jobs\.batches\<key>.new.json` 一次成立，之後的失敗不會讓它消失，只回 `DISPATCH_DELAYED` 警告；status 的 `batchId` 標示同一批。preview 每筆 plan 含 `checkoutTarget` |
 | `GET /api/jobs`、`GET /api/jobs/<id>` | 列表／狀態 |
 | `GET /api/jobs/<id>/log?from=<offset>` | 增量 log；`?download=1` 下載 `.log` 檔 |
 | `GET /api/jobs/<id>/search?q=&kind=error|fail|warning` | 搜尋 |

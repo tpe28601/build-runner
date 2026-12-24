@@ -85,7 +85,7 @@ def tool_error(exc):
     if exc.code.endswith("_NOT_FOUND"):
         status = 404
     elif exc.code in ("JOB_BUSY", "JOB_NOT_ACTIVE", "WORKSPACE_EXISTS", "CHECKOUT_CONFIRM_REQUIRED",
-                      "CHECKOUT_UNTRACKED_CONFLICT", "CHECKOUT_STATE_UNKNOWN"):
+                      "CHECKOUT_UNTRACKED_CONFLICT", "CHECKOUT_STATE_UNKNOWN", "REQUEST_ID_CONFLICT"):
         status = 409
     elif exc.exit_code in (1, 5):
         status = 500
@@ -781,9 +781,11 @@ class Api:
                                            overrides=body.get("params"), checkouts=specs or None,
                                            artifact_rule=artifact_rule, tweaks=body.get("tweaks"),
                                            artifact_dest=artifact_dest,
-                                           checkout_token=optional_token(body))
+                                           checkout_token=optional_token(body),
+                                           request_id=None if preview else body.get("requestId"))
+        replayed = any(warning["code"] == "REQUEST_REPLAYED" for warning in warnings)
         extra = {"checkoutToken": [row.pop("checkoutToken") for row in result][0]} if preview else {}
-        return ok(result, 200 if preview else 201, warnings=warnings, **extra)
+        return ok(result, 200 if preview or replayed else 201, warnings=warnings, **extra)
 
     def job_route(self, method, job_id, action, query, body):
         row = jobs.get_job(self.data, job_id)

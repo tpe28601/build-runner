@@ -14,7 +14,7 @@ import sys
 import time
 from uuid import uuid4
 
-from . import artifacts, checkout_guard, history, paramsets, recipes, workspaces
+from . import artifacts, checkout_guard, history, paramsets, recipes, submissions, workspaces
 from .paths import ROOT, ToolError, file_lock, read_json, write_json
 
 ACTIVE = {"queued", "running"}
@@ -158,7 +158,22 @@ def reconcile(data):
                 with lock(data):
                     dispatch(data)
                 return list_jobs(data)
+    waiting = any(row["state"] == "queued" for row in rows) and not any(row["state"] == "running" for row in rows)
+    if waiting or submissions.unfinished(data):
+        # Nobody is left to start these: the last dispatch failed or was interrupted.
+        try:
+            with lock(data):
+                dispatch(data)
+        except (OSError, ToolError):
+            return rows   # busy or still failing: the next refresh tries again
+        return list_jobs(data)
     return rows
+
+
+def resume(data):
+    """Continue the queue an earlier process left behind."""
+    with lock(data):
+        dispatch(data)
 
 
 def settings(data):
@@ -319,8 +334,8 @@ def confirm_required(found, token):
                      token=token, changes=sorted(found["changes"])[:50], count=len(found["changes"]), resets=found["resets"])
 
 
-def start(data, workspace, recipe_name, preset=None, *, dry_run=False):
-    rows, warnings = start_many(data, [workspace], recipe_name, preset, dry_run=dry_run)
+def start(data, workspace, recipe_name, preset=None, *, dry_run=False, request_id=None):
+    rows, warnings = start_many(data, [workspace], recipe_name, preset, dry_run=dry_run, request_id=request_id)
     rows[0].pop("checkoutToken", None)
     return rows[0], warnings
 
@@ -333,15 +348,44 @@ def create_queued_job(data, preview, plan, *, pending=False, queued_at=None):
         "pid": None, "argv": [],
     }
     folder = job_dir(data, row["id"])
-    write_json(folder / "plan.json", plan)
-    (folder / "build.log").touch()
-    write_json(folder / ("status.pending.json" if pending else "status.json"), row)
+    try:
+        write_json(folder / "plan.json", plan)
+        (folder / "build.log").touch()
+        write_json(folder / ("status.pending.json" if pending else "status.json"), row)
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
     return row
 
 
 def start_many(data, workspace_rows, recipe_name, preset=None, *, dry_run=False, overrides=None,
                restrict_values=False, checkouts=None, artifact_rule=None, tweaks=None, artifact_dest=None,
-               checkout_token=None):
+               checkout_token=None, request_id=None):
+    """Submit one job per workspace and target: all of them or none.
+
+    Repeating a *request_id* returns the jobs it made the first time.
+    """
+    content = submissions.digest([[row["id"] for row in workspace_rows], recipe_name, preset or None, overrides or None,
+                                  checkouts or None, artifact_rule, tweaks or None, artifact_dest])
+    if request_id is not None:
+        submissions.check_id(request_id)
+
+    def replay():
+        """The answer to a request that already took effect. Its inputs may have changed since."""
+        found = submissions.find(data, request_id, content) if request_id is not None and not dry_run else None
+        if not found:
+            return None
+        submissions.settle(data)
+        rows = [row for row in (read_json(job_dir(data, job_id) / "status.json") for job_id in found) if row]
+        if not rows:
+            raise ToolError("REQUEST_ID_CONFLICT", "這次送出的 Job 已經建立過，後來被刪除了。要再建置請重新送出。")
+        return rows, [{"code": "REQUEST_REPLAYED", "message": "這次送出先前已經成立，沒有另外建立 Job。"}]
+
+    if request_id is not None and not dry_run:
+        with lock(data):
+            answer = replay()
+        if answer:
+            return answer
     recipe = recipes.get_recipe(data, recipe_name)
     uses_params = any(isinstance(step, dict) and step.get("enabled") is not False and step.get("useParams")
                       for step in recipe["steps"])
@@ -405,7 +449,12 @@ def start_many(data, workspace_rows, recipe_name, preset=None, *, dry_run=False,
         return [{**preview, "checkoutToken": token} for preview, _ in plans], [*risks, *validate(list_jobs(data))]
 
     with lock(data):
+        answer = replay()   # the same request may have arrived twice at once
+        if answer:
+            return answer
         limit(data)
+        submissions.settle(data)
+        submissions.purge(data)
         active = list_jobs(data)
         recover_dead(data, active)
         warnings = validate(active)
@@ -413,18 +462,30 @@ def start_many(data, workspace_rows, recipe_name, preset=None, *, dry_run=False,
         # can tie and then the random id wins. Nudge each queuedAt up so the
         # multi-target queue keeps the exact order the user arranged.
         stamp = datetime.now(timezone.utc)
-        ids = []
-        for preview, plan in plans:
-            queued_at = stamp.isoformat(timespec="milliseconds")
-            ids.append(create_queued_job(data, preview, plan, queued_at=queued_at)["id"])
-            stamp = max(stamp + timedelta(milliseconds=1), datetime.now(timezone.utc))
-        dispatch(data)
-        return [get_job(data, job_id) for job_id in ids], warnings
+        rows, batch = [], request_id or uuid4().hex
+        try:
+            for preview, plan in plans:
+                queued_at = stamp.isoformat(timespec="milliseconds")
+                rows.append(create_queued_job(data, {**preview, "batchId": batch}, plan, pending=True, queued_at=queued_at))
+                stamp = max(stamp + timedelta(milliseconds=1), datetime.now(timezone.utc))
+            record = submissions.commit(data, batch, content, [row["id"] for row in rows])
+        except Exception:
+            for row in rows:
+                shutil.rmtree(job_dir(data, row["id"]), ignore_errors=True)
+            raise
+        # The jobs exist from here on, so a problem below must not look like a failed submission.
+        try:
+            submissions.promote(data, record)
+            dispatch(data)
+        except (OSError, ToolError) as exc:
+            warnings.append({"code": "DISPATCH_DELAYED", "message": f"Job 已建立，但暫時無法啟動，稍後會自動再試：{exc}"})
+        return [read_json(job_dir(data, row["id"]) / "status.json", row) for row in rows], warnings
 
 
 def dispatch(data, *, breakaway=False):
     """Start queued jobs in order. Caller holds the job lock."""
     maximum = limit(data)
+    submissions.settle(data)
     rows = list_jobs(data)
     recover_dead(data, rows)
     flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS

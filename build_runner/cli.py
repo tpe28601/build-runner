@@ -38,6 +38,7 @@ def parser():
     run.add_argument("--workspace", required=True)
     run.add_argument("--recipe", required=True)
     run.add_argument("--preset")
+    run.add_argument("--request-id", help="Repeat the same ID after an unknown result to get the same job, not a second one")
     run.add_argument("--wait", action="store_true", help="Wait for the job's final result")
     imports = commands.add_parser("import-params", parents=[common], help="Import a local parameter table")
     imports.add_argument("file", type=Path)
@@ -108,7 +109,8 @@ def execute(args):
         warnings = result.pop("warnings")
     elif command == "run":
         workspace = workspaces.get_workspace(data, args.workspace)
-        result, warnings = jobs.start(data, workspace, args.recipe, args.preset, dry_run=args.dry_run)
+        result, warnings = jobs.start(data, workspace, args.recipe, args.preset, dry_run=args.dry_run,
+                                      request_id=args.request_id)
         if args.wait and not args.dry_run:
             result = jobs.wait(data, result["id"])
         code = {"failed": 1, "stopped": 4}.get(result.get("state"), 0)

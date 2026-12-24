@@ -141,6 +141,7 @@ async function api(path, method = "GET", body = {}) {
   const data = await response.json();
   if (!response.ok) {
     const error = new Error(data.error?.message || "請求失敗");
+    error.status = response.status;
     error.code = data.error?.code;
     error.detail = data.error?.detail;
     throw error;

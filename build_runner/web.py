@@ -18,7 +18,7 @@ import webbrowser
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from build_runner import jobs
+from build_runner import jobs, submissions
 from build_runner.paths import ROOT, ToolError, data_dir, read_json, write_json
 from build_runner.web_api import Api, Download, HttpError
 from standalone_update import handle_update
@@ -350,9 +350,14 @@ def main(argv=None):
                 raise ToolError("ASSET_MISSING", f"缺少介面檔案 {file}。", 1)
         try:
             with jobs.lock(data):
+                submissions.settle(data)   # recorded jobs are not orphans
                 jobs.sweep_orphans(data)
         except (ToolError, OSError):
             pass  # Orphan cleanup is best effort and must never block startup.
+        try:
+            jobs.resume(data)
+        except (ToolError, OSError):
+            pass  # The page's next refresh tries again.
         server = bind_server(args.port, manifest["web"]["defaultPort"])
     except (ToolError, OSError) as exc:
         print(str(exc), file=sys.stderr)

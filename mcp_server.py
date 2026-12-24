@@ -33,8 +33,9 @@ TOOLS = {
     "describe_params": tool("Describe the allowed parameters and presets of a saved table.",
                             {"name": TEXT}, ["name"]),
     "start_build": tool(
-        "Start a saved recipe in a registered workspace. Inspect the recipe before starting it.",
-        {"workspace": TEXT, "recipe": TEXT, "preset": TEXT, "params": {"type": "object"}},
+        "Start a saved recipe in a registered workspace. Inspect the recipe before starting it. "
+        "Pass your own unique requestId; if the result is lost, repeat the call with the same one to avoid a second build.",
+        {"workspace": TEXT, "recipe": TEXT, "preset": TEXT, "params": {"type": "object"}, "requestId": TEXT},
         ["workspace", "recipe"],
     ),
     "get_job": tool("Get a job's state and current step.", JOB, ["jobId"]),
@@ -144,9 +145,10 @@ class Server:
     def describe_params(self, name):
         return paramsets.load(self.data, name)
 
-    def start_build(self, workspace, recipe, preset=None, params=None):
+    def start_build(self, workspace, recipe, preset=None, params=None, requestId=None):
         row = workspaces.get_workspace(self.data, workspace)
-        results, warnings = jobs.start_many(self.data, [row], recipe, preset, overrides=params, restrict_values=True)
+        results, warnings = jobs.start_many(self.data, [row], recipe, preset, overrides=params, restrict_values=True,
+                                           request_id=requestId)
         return {"jobId": results[0]["id"], "state": results[0]["state"], "warnings": warnings}
 
     def get_job(self, jobId):

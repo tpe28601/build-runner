@@ -581,10 +581,16 @@ listen($("start-build"), "click", async () => {
     announce("請確認底部的警告，再按一次「仍要開始」。", true);
     return;
   }
-  let result;
+  // One ID per press. It is kept only while the outcome is unknown, so pressing
+  // again after a lost answer finds the same Jobs instead of building twice.
+  if (build.request?.key !== key) build.request = { key, id: crypto.randomUUID() };
+  let result, warnings;
   try {
-    ({ result } = await api("/jobs", "POST", { ...body, checkoutToken: build.checkoutToken }));
+    ({ result, warnings } = await api("/jobs", "POST", { ...body, checkoutToken: build.checkoutToken, requestId: build.request.id }));
+    build.request = null;
   } catch (error) {
+    if (error.status >= 400 && error.status < 500) build.request = null;
+    if (!error.status) throw new Error("沒有收到回應，不確定有沒有送出。直接再按一次就好，不會重複建置。");
     if (error.code === "CHECKOUT_CONFIRM_REQUIRED") {
       build.checkKey = "";   // the files changed since the check: show them again and ask again
       scheduleCheck();
@@ -606,7 +612,9 @@ listen($("start-build"), "click", async () => {
   build.checkKey = "";
   await syncJobs();
   openLog(result[0].id);
-  announce("已建立 " + result.length + " 個 Job。");
+  const codes = new Set((warnings || []).map((warning) => warning.code));
+  announce(codes.has("REQUEST_REPLAYED") ? "上一次其實已經送出，沒有重複建立 Job。"
+    : "已建立 " + result.length + " 個 Job。" + (codes.has("DISPATCH_DELAYED") ? "暫時無法啟動，稍後會自動再試。" : ""));
 });
 
 $("tweak").addEventListener("toggle", () => localStorage.setItem(TWEAK_OPEN_KEY, $("tweak").open ? "1" : "0"));
