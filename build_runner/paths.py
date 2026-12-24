@@ -55,9 +55,21 @@ def data_dir(override=None):
     return (Path(local) / "DevToolbox" / TOOL_ID).resolve()
 
 
+def when_allowed(action, *, patient=True):
+    """Run a file action again for up to a second: on Windows it is denied while another program has the file."""
+    deadline = time.monotonic() + (1 if patient else 0)
+    while True:
+        try:
+            return action()
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
+
+
 def read_json(path, default=None):
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(when_allowed(lambda: path.read_text(encoding="utf-8")))
     except FileNotFoundError:
         return default
     except (ValueError, UnicodeError) as exc:
@@ -65,15 +77,7 @@ def read_json(path, default=None):
 
 
 def replace(source, target, *, patient=True):
-    """os.replace that waits a moment: on Windows a short-lived reader may deny it."""
-    deadline = time.monotonic() + (1 if patient else 0)
-    while True:
-        try:
-            return os.replace(source, target)
-        except PermissionError:
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(0.02)
+    return when_allowed(lambda: os.replace(source, target), patient=patient)
 
 
 def write_json(path, value):
