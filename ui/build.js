@@ -463,6 +463,7 @@ function dockStatus(tone, text) {
 const warningText = ({ code, message }) => code.startsWith("CHECKOUT_") ? message
   : code === "SHARED_GIT_DIR" ? "有 Workspace 共用同一個 Git repo"
   : code === "QUEUE_SAME_WORKSPACE" ? "同一資料夾已有 Job，會排在後面依序執行"
+  : code === "QUEUE_REPO_UNKNOWN" ? "Git 沒有回應，無法確認是不是同一個 repo，會等要切換版本的 Job 結束再執行"
   : code === "QUEUE_SHARED_CHECKOUT" ? "同一個 Git repo 有 Job 要切換版本，會等它結束再執行" : "有 Job 使用相同的資料夾";
 
 function renderDock() {

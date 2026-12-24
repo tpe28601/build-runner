@@ -7,11 +7,10 @@ completed, by this call or by whoever takes the job lock next. Callers hold that
 
 import hashlib
 import json
-import os
 import re
 import time
 
-from .paths import ToolError, read_json, write_json
+from .paths import ToolError, read_json, replace, write_json
 
 KEEP_SEC = 7 * 24 * 3600   # a retry comes seconds later; days cover a machine left asleep
 
@@ -49,19 +48,33 @@ def commit(data, request_id, content, job_ids):
     return record
 
 
-def promote(data, record):
+def promote(data, record, *, patient=False):
     """Make the staged jobs visible to the dispatcher. Safe to repeat."""
     for job_id in record["jobIds"]:
         pending = data / "jobs" / job_id / "status.pending.json"
         if pending.is_file():
-            os.replace(pending, pending.with_name("status.json"))
+            replace(pending, pending.with_name("status.json"), patient=patient)
     path = folder(data) / f"{key_of(record['requestId'])}.new.json"
     if path.is_file():
-        os.replace(path, path.with_name(path.name.replace(".new.json", ".json")))
+        replace(path, path.with_name(path.name.replace(".new.json", ".json")), patient=patient)
 
 
 def unfinished(data):
     return list(folder(data).glob("*.new.json"))
+
+
+def publishing(data):
+    """{job ID: its status row, or None once published} for accepted batches that still have a staged job."""
+    found = {}
+    for path in unfinished(data):
+        try:
+            ids = read_json(path, {}).get("jobIds", ())
+            rows = {job_id: read_json(data / "jobs" / job_id / "status.pending.json") for job_id in ids}
+        except (OSError, ToolError):
+            continue
+        if any(rows.values()):
+            found.update({job_id: row and {**row, "publishing": True} for job_id, row in rows.items()})
+    return found
 
 
 def settle(data):

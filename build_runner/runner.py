@@ -313,6 +313,8 @@ def run(data, job_id):
             deadline = time.monotonic() + plan["timeoutSec"]
         git = workspaces.git_state(plan["workspacePath"], include_dirty=False)
         row.update(branch=git["branch"], commit=git["commit"])
+        if git["gitCommonDir"]:   # it may not have been known when the job was submitted
+            row.update(gitCommonDir=git["gitCommonDir"], gitUnknown=False)
         if plan.get("artifactRules"):
             row["step"] = "記錄建置前狀態"
             with jobs.lock(data):

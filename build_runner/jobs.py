@@ -15,7 +15,7 @@ import time
 from uuid import uuid4
 
 from . import artifacts, checkout_guard, history, paramsets, recipes, submissions, workspaces
-from .paths import ROOT, ToolError, file_lock, read_json, write_json
+from .paths import ROOT, ToolError, file_lock, read_json, replace, write_json
 
 ACTIVE = {"queued", "running"}
 RESTARTABLE = ACTIVE | {"stopped", "failed"}
@@ -41,10 +41,16 @@ def job_dir(data, job_id):
 
 
 def get_job(data, job_id):
-    row = read_json(job_dir(data, job_id) / "status.json")
+    path = job_dir(data, job_id) / "status.json"
+    row = read_json(path) or submissions.publishing(data).get(job_id) or read_json(path)   # published meanwhile
     if row is None:
         raise ToolError("JOB_NOT_FOUND", f"找不到 Job：{job_id}")
     return row
+
+
+def refuse_unpublished(row):
+    if row.get("publishing"):
+        raise ToolError("JOB_BUSY", "這個 Job 剛送出，還在完成建立，請稍後再試。", 1)
 
 
 def remove_job_dir(data, job_id):
@@ -65,6 +71,7 @@ def sweep_orphans(data, *, max_age_sec=24 * 3600):
     behaviour. Caller holds the job lock (or runs before the server starts).
     """
     known = {row.get("id") for row in history.list_history(data)}
+    accepted = bool(submissions.unfinished(data))
     cutoff = time.time() - max_age_sec
     removed = []
     jobs_root = data / "jobs"
@@ -77,8 +84,8 @@ def sweep_orphans(data, *, max_age_sec=24 * 3600):
             row = None   # corrupt status file: still sweep the folder once it is old enough
         if isinstance(row, dict) and (row.get("state") in ACTIVE or row.get("historyPending")):
             continue
-        if folder.name in known:
-            continue
+        if folder.name in known or accepted and (folder / "status.pending.json").exists():
+            continue   # recorded, or part of an accepted submission that is still being completed
         try:
             newest = max((item.stat().st_mtime for item in folder.rglob("*") if item.is_file()), default=0)
             if newest > cutoff:
@@ -100,6 +107,13 @@ def save(data, row):
 def list_jobs(data):
     rows = [read_json(path) for path in (data / "jobs").glob("*/status.json")]
     return sorted((row for row in rows if row is not None), key=lambda row: (row["queuedAt"], row["id"]))
+
+
+def with_publishing(data, rows):
+    """The jobs plus those of an accepted submission that could not be published yet."""
+    here = {row["id"] for row in rows}
+    more = [row for job_id, row in submissions.publishing(data).items() if row and job_id not in here]
+    return sorted([*rows, *more], key=lambda row: (row["queuedAt"], row["id"]))
 
 
 @contextmanager
@@ -223,19 +237,34 @@ def same_repo(first, second):
     return one == two or one in two.parents or two in one.parents
 
 
+def repo_unknown(row):
+    """Git did not answer which repository this is. Rows of earlier versions cannot tell that from "none"."""
+    return not row.get("gitCommonDir") and row.get("gitUnknown", True)
+
+
+def may_share_repo(first, second):
+    known_none = any(not row.get("gitCommonDir") and not repo_unknown(row) for row in (first, second))
+    return not known_none and (repo_unknown(first) or repo_unknown(second))
+
+
 def waits_for(row, other):
     """Why these two jobs may not run at the same time, or None. The order does not matter."""
     if workspaces.path_key(row["workspacePath"]) == workspaces.path_key(other["workspacePath"]):
         return "QUEUE_SAME_WORKSPACE"
     # Switching rewrites the files a build in the same repository is reading.
-    if (row.get("checkoutTarget") or other.get("checkoutTarget")) and same_repo(row, other):
-        return "QUEUE_SHARED_CHECKOUT"
+    if row.get("checkoutTarget") or other.get("checkoutTarget"):
+        if same_repo(row, other):
+            return "QUEUE_SHARED_CHECKOUT"
+        if may_share_repo(row, other):
+            return "QUEUE_REPO_UNKNOWN"
     return None
 
 
 CONFLICT_MESSAGES = {
     "QUEUE_SAME_WORKSPACE": "Same workspace; runs after the current jobs.",
     "QUEUE_SHARED_CHECKOUT": "One of the jobs switches the version of the shared Git repository; runs after the current jobs.",
+    "QUEUE_REPO_UNKNOWN": "Git did not answer whether these jobs share a repository, and one switches versions; "
+                          "runs after the current jobs.",
     "SHARED_GIT_DIR": "Workspaces share a Git repository.",
 }
 
@@ -261,7 +290,7 @@ def job_plan(workspace, recipe, recipe_name, preset, table, overrides, artifact_
         # before the first step, so queued jobs each build their own revision.
         plan["checkout"] = checkout
     path = str(plan["workspacePath"])
-    git = state or workspaces.git_state(path, include_dirty=False)
+    git = state or workspaces.git_state(path, include_dirty=False, patient=True)
     preview = {
         "workspace": workspace["name"],
         "workspaceId": workspace["id"],
@@ -273,6 +302,7 @@ def job_plan(workspace, recipe, recipe_name, preset, table, overrides, artifact_
         "branch": git["branch"],
         "commit": git["commit"],
         "gitCommonDir": git["gitCommonDir"],
+        "gitUnknown": git["gitUnknown"],
         "checkoutTarget": (checkout or {}).get("target"),
         "params": plan["params"],
     }
@@ -368,7 +398,7 @@ def start_many(data, workspace_rows, recipe_name, preset=None, *, dry_run=False,
 
     Repeating a *request_id* returns the jobs it made the first time.
     """
-    content = submissions.digest([[row["id"] for row in workspace_rows], recipe_name, preset or None, overrides or None,
+    content = submissions.digest([[row["id"] for row in workspace_rows], recipe_name, preset, overrides or None,
                                   checkouts or None, artifact_rule, tweaks or None, artifact_dest])
     if request_id is not None:
         submissions.check_id(request_id)
@@ -379,10 +409,14 @@ def start_many(data, workspace_rows, recipe_name, preset=None, *, dry_run=False,
         if not found:
             return None
         submissions.settle(data)
-        rows = [row for row in (read_json(job_dir(data, job_id) / "status.json") for job_id in found) if row]
+        staged = submissions.publishing(data)
+        rows = [row for row in (read_json(job_dir(data, job_id) / "status.json") or staged.get(job_id) for job_id in found) if row]
         if not rows:
             raise ToolError("REQUEST_ID_CONFLICT", "這次送出的 Job 已經建立過，後來被刪除了。要再建置請重新送出。")
-        return rows, [{"code": "REQUEST_REPLAYED", "message": "這次送出先前已經成立，沒有另外建立 Job。"}]
+        warnings = [{"code": "REQUEST_REPLAYED", "message": "這次送出先前已經成立，沒有另外建立 Job。"}]
+        if any(row.get("publishing") for row in rows):
+            warnings.append({"code": "DISPATCH_DELAYED", "message": "Job 已建立，但暫時無法啟動，稍後會自動再試。"})
+        return rows, warnings
 
     if request_id is not None and not dry_run:
         with lock(data):
@@ -415,7 +449,7 @@ def start_many(data, workspace_rows, recipe_name, preset=None, *, dry_run=False,
     # its jobs in the order the user picked them. git_state is identical for
     # every plan of one workspace, so query it once per workspace (a 30-target
     # batch would otherwise spawn ~90 git processes just for branch/commit).
-    states = {row["id"]: workspaces.git_state(row["path"], include_dirty=False) for row in workspace_rows}
+    states = {row["id"]: workspaces.git_state(row["path"], include_dirty=False, patient=True) for row in workspace_rows}
     plans = [job_plan(row, recipe, recipe_name, preset, table, overrides, artifact_rules, checkout,
                       state=states[row["id"]], tweaks=tweaks)
              for checkout in (checkouts or [None]) for row in workspace_rows]
@@ -478,7 +512,7 @@ def start_many(data, workspace_rows, recipe_name, preset=None, *, dry_run=False,
             raise
         # The jobs exist from here on, so a problem below must not look like a failed submission.
         try:
-            submissions.promote(data, record)
+            submissions.promote(data, record, patient=True)
             dispatch(data)
         except (OSError, ToolError) as exc:
             warnings.append({"code": "DISPATCH_DELAYED", "message": f"Job 已建立，但暫時無法啟動，稍後會自動再試：{exc}"})
@@ -496,10 +530,11 @@ def dispatch(data, *, breakaway=False):
         flags |= subprocess.CREATE_BREAKAWAY_FROM_JOB
     running = sum(row["state"] == "running" for row in rows)
     ahead = [row for row in rows if row["state"] == "running"]
+    incomplete = submissions.publishing(data)   # a batch starts only when all its jobs are there
     for row in rows:
         if maximum and running >= maximum:
             break
-        if row["state"] != "queued":
+        if row["state"] != "queued" or row["id"] in incomplete:
             continue
         if any(waits_for(row, other) for other in ahead):
             # A waiting job also holds back the later ones it conflicts with,
@@ -649,6 +684,7 @@ def stop(data, job_id):
         row = get_job(data, job_id)
         if row["state"] not in ACTIVE:
             return row
+        refuse_unpublished(row)
         result = stop_active_job(data, row)
         dispatch(data)
         return result
@@ -679,8 +715,9 @@ def restart(data, job_id, *, checkout_token=None):
     switch would drop local work that *checkout_token* does not cover.
     """
     snapshot = get_job(data, job_id)
+    refuse_unpublished(snapshot)
     # Read the checkout without blocking other jobs while Git answers.
-    git = (workspaces.git_state(snapshot["workspacePath"], include_dirty=False)
+    git = (workspaces.git_state(snapshot["workspacePath"], include_dirty=False, patient=True)
            if snapshot["state"] in RESTARTABLE else None)
     checkout = restart_checkout(data, snapshot, checkout_token)
     with lock(data):
@@ -705,11 +742,11 @@ def restart(data, job_id, *, checkout_token=None):
             # Re-reading git inside the lock is the trade for keeping the
             # common path lock-free.
             git = workspaces.git_state(original["workspacePath"], include_dirty=False)
-        git_common = git["gitCommonDir"] if git else original.get("gitCommonDir")
+        repo = {key: source.get(key) for source in [git or original] for key in ("gitCommonDir", "gitUnknown") if key in source}
         # A restart re-runs the saved plan, checkout target included; the
         # dispatch serialiser must see the replacement as a checkout job.
         plan = read_json(job_dir(data, replacement_id or job_id) / "plan.json")
-        warnings = check_conflicts(data, {**original, "gitCommonDir": git_common}, rows=peers)
+        warnings = check_conflicts(data, {**original, **repo}, rows=peers)
 
         if not replacement_id:
             if not isinstance(plan, dict) or not plan.get("steps"):
@@ -722,7 +759,7 @@ def restart(data, job_id, *, checkout_token=None):
             )}
             if plan.get("shortPath"):
                 preview["shortPath"] = plan["shortPath"]
-            preview.update(branch=git["branch"], commit=git["commit"], gitCommonDir=git_common,
+            preview.update(branch=git["branch"], commit=git["commit"], **repo,
                            restartedFrom=job_id)
             if checkout:
                 plan["checkout"] = checkout
@@ -738,7 +775,7 @@ def restart(data, job_id, *, checkout_token=None):
             raise ToolError("JOB_NOT_FOUND", "找不到重來後的 Job。")
         if original["state"] in ACTIVE:
             stop_active_job(data, original)
-        os.replace(pending, pending.with_name("status.json"))
+        replace(pending, pending.with_name("status.json"))
         dispatch(data)
         return get_job(data, replacement_id), warnings
 

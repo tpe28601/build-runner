@@ -192,13 +192,26 @@ OPERATION_MARKERS = (
 )
 
 
-def git_state(path, include_dirty=True):
+def in_repository(path):
+    """Whether a .git exists here or above, without asking Git. True when that cannot be read."""
+    try:
+        folder = Path(path).resolve()
+        return any(os.path.lexists(parent / ".git") for parent in (folder, *folder.parents))
+    except OSError:
+        return True
+
+
+def git_state(path, include_dirty=True, *, patient=False):
     # --absolute-git-dir costs nothing extra here and yields the per-worktree
     # dir where revert/cherry-pick/merge state files live.
-    dirs = git(path, "rev-parse", "--path-format=absolute", "--git-common-dir", "--absolute-git-dir")
+    ask = ("rev-parse", "--path-format=absolute", "--git-common-dir", "--absolute-git-dir")
+    dirs = git(path, *ask)
+    unknown = not dirs and in_repository(path)   # no answer is not the same as no repository
+    if unknown and patient:
+        dirs = git(path, *ask, timeout=30)
     common, _, gitdir = (dirs or "").partition("\n")
     if not common:
-        return {"gitCommonDir": None, "branch": None, "commit": None, "subject": None, "dirty": None,
+        return {"gitCommonDir": None, "gitUnknown": unknown, "branch": None, "commit": None, "subject": None, "dirty": None,
                 "gitOperation": None}
     branch = git(path, "symbolic-ref", "--quiet", "--short", "HEAD")
     head = git(path, "log", "-1", "--format=%h%n%s")
@@ -213,6 +226,7 @@ def git_state(path, include_dirty=True):
                 break
     return {
         "gitCommonDir": path_key(common),
+        "gitUnknown": False,
         "branch": branch,
         "commit": commit or None,
         "subject": subject or None,

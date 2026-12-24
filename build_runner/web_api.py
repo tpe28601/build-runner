@@ -215,7 +215,7 @@ class Api:
             if method == "POST" and task[2]:
                 return ok(self.analyses.cancel(task[1]))
         if path == "/api/jobs" and method == "GET":
-            return ok(list(reversed(jobs.reconcile(self.data))))
+            return ok(list(reversed(jobs.with_publishing(self.data, jobs.reconcile(self.data)))))
         if method == "POST" and path in ("/api/jobs", "/api/jobs/check"):
             return self.start_jobs(body, path.endswith("/check"))
         job = re.fullmatch(r"/api/jobs/([a-f0-9]{32})(?:/([a-z]+))?", path)
@@ -540,7 +540,8 @@ class Api:
                 active = [row for row in rows if row["state"] in jobs.ACTIVE]
                 key = workspaces.path_key(path)
                 if any(workspaces.path_key(row["workspacePath"]) == key or
-                       jobs.same_repo(row, {"gitCommonDir": common}) for row in active):
+                       jobs.same_repo(row, {"gitCommonDir": common}) or
+                       jobs.may_share_repo(row, {"gitCommonDir": common}) for row in active):
                     raise ToolError("JOB_BUSY", "此 Git repo 有執行中或排隊的 build。")
             if action == "pull":
                 workspaces.git(path, "pull", "--ff-only", required=True, timeout=120)

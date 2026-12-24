@@ -1,6 +1,7 @@
 """One press of 開始 Build makes one batch, however the answer gets lost."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,7 @@ from unittest import mock
 import warnings
 
 from build_runner import jobs, submissions
-from build_runner.paths import ToolError, write_json
+from build_runner.paths import ToolError, read_json, write_json
 from build_runner.web_api import Api, HttpError
 
 
@@ -128,7 +129,7 @@ class SubmissionTests(unittest.TestCase):
         self.assertEqual(self.built(), [1, 1, 1])
 
     def test_crash_at_every_point_never_builds_twice(self):
-        def halfway(data, record):
+        def halfway(data, record, **_):
             pending = data / "jobs" / record["jobIds"][0] / "status.pending.json"
             os.replace(pending, pending.with_name("status.json"))
             raise Crash
@@ -148,6 +149,72 @@ class SubmissionTests(unittest.TestCase):
                 self.assertEqual(self.built(), [number] * 3)
                 self.assertEqual(list((self.data / "jobs" / ".batches").glob("*.new.json")), [])
 
+    @contextmanager
+    def stuck(self, *numbers):
+        """Another program keeps these jobs' files open: they cannot be published yet."""
+        real = os.replace
+
+        def replace(source, target):
+            if Path(source).name == "status.pending.json" and read_json(Path(source))["workspaceId"] in {f"ws{n}" for n in numbers}:
+                raise PermissionError(5, "in use")
+            return real(source, target)
+        with mock.patch.object(os, "replace", replace):
+            yield
+
+    def test_accepted_batch_keeps_its_jobs_while_they_cannot_be_published(self):
+        for number, stuck in enumerate(((0,), (1,), (0, 1, 2)), 1):
+            with self.subTest(stuck=stuck):
+                press = f"stuck-{number}"
+                with self.stuck(*stuck):
+                    first = self.submit(press)[1]
+                    ids = [row["id"] for row in first["result"]]
+                    self.assertIn("DISPATCH_DELAYED", [warning["code"] for warning in first["warnings"]])
+                    status, again = self.submit(press)
+                    self.assertEqual((status, [row["id"] for row in again["result"]]), (200, ids))
+                    listed = self.api.route("GET", "/api/jobs", {}, None)[1]["result"]
+                    self.assertEqual([row["id"] for row in listed if row["id"] in ids], ids[::-1])
+                    self.assertEqual({jobs.get_job(self.data, job_id)["state"] for job_id in ids}, {"queued"})   # none starts alone
+                    waiting = jobs.get_job(self.data, ids[stuck[0]])
+                    self.assertIs(waiting["publishing"], True)
+                    for change in (jobs.stop, jobs.restart):
+                        with self.assertRaises(ToolError) as raised:
+                            change(self.data, waiting["id"])
+                        self.assertEqual(raised.exception.code, "JOB_BUSY")
+                self.finish()
+                for job_id in ids:
+                    row = jobs.wait(self.data, job_id)
+                    self.assertEqual((row["state"], "publishing" in row), ("success", False))
+                self.assertEqual(self.built(), [number] * 3)
+
+    def test_brief_lock_while_publishing_is_waited_out(self):
+        real, calls = os.replace, []
+
+        def replace(source, target):
+            if Path(source).name == "status.pending.json" and len(calls) < 3:
+                calls.append(1)
+                raise PermissionError(5, "in use")
+            return real(source, target)
+        with mock.patch.object(os, "replace", replace):
+            answer = self.submit()[1]
+        self.assertNotIn("DISPATCH_DELAYED", [warning["code"] for warning in answer["warnings"]])
+        self.finish()
+
+    def test_waiting_for_a_job_that_is_not_published_yet(self):
+        with self.stuck(0):
+            job_id = self.submit(places=("ws0",))[1]["result"][0]["id"]
+        self.assertEqual(jobs.wait(self.data, job_id)["state"], "success")
+
+    def test_clean_up_leaves_accepted_jobs_alone(self):
+        with self.stuck(0, 1, 2):
+            ids = [row["id"] for row in self.submit()[1]["result"]]
+            for path in (self.data / "jobs").rglob("*"):
+                os.utime(path, (0, 0))
+            self.assertEqual(jobs.sweep_orphans(self.data), [])
+        jobs.resume(self.data)
+        for job_id in ids:
+            jobs.wait(self.data, job_id)
+        self.assertEqual(self.built(), [1, 1, 1])
+
     def test_restarted_server_finishes_a_recorded_batch(self):
         with mock.patch.object(submissions, "promote", side_effect=Crash), self.assertRaises(Crash):
             self.submit()
@@ -164,6 +231,20 @@ class SubmissionTests(unittest.TestCase):
         with self.assertRaises(HttpError) as raised:
             self.submit()
         self.assertEqual(raised.exception.response["error"]["code"], "REQUEST_ID_CONFLICT")
+
+    def test_no_preset_and_the_default_values_are_different_requests(self):
+        table = {"name": "Table", "params": [{"key": "label", "flag": "-label", "type": "value", "default": "A"}],
+                 "presets": {"B": {"label": "B"}}}
+        write_json(self.data / "paramsets" / "table.json", table)
+        write_json(self.data / "recipes" / "labels.json", {"name": "labels", "paramset": "table", "steps": [
+            {"argv": ["cmd.exe", "/d", "/c", "echo"], "useParams": True, "preset": "B"}]})
+        [row] = self.submit(places=("ws0",), recipe="labels")[1]["result"]
+        self.assertIn("B", row["argvPreview"][0])
+        with self.assertRaises(HttpError) as raised:
+            self.submit(places=("ws0",), recipe="labels", preset="")
+        self.assertEqual(raised.exception.response["error"]["code"], "REQUEST_ID_CONFLICT")
+        self.assertEqual(self.submit(places=("ws0",), recipe="labels", params={})[0], 200)   # the same thing
+        self.finish()
 
     def test_old_records_are_dropped_and_bad_ids_refused(self):
         self.submit()

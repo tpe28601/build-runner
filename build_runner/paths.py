@@ -64,6 +64,18 @@ def read_json(path, default=None):
         raise ToolError("INVALID_JSON", f"Invalid JSON in {path.name}.") from exc
 
 
+def replace(source, target, *, patient=True):
+    """os.replace that waits a moment: on Windows a short-lived reader may deny it."""
+    deadline = time.monotonic() + (1 if patient else 0)
+    while True:
+        try:
+            return os.replace(source, target)
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
+
+
 def write_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
@@ -72,16 +84,7 @@ def write_json(path, value):
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
             json.dump(value, stream, ensure_ascii=False, allow_nan=False, indent=2)
             stream.write("\n")
-        # On Windows a short-lived reader may momentarily deny replacement.
-        deadline = time.monotonic() + 1
-        while True:
-            try:
-                os.replace(tmp, path)
-                break
-            except PermissionError:
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.02)
+        replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
 

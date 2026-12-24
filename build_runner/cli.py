@@ -115,7 +115,7 @@ def execute(args):
             result = jobs.wait(data, result["id"])
         code = {"failed": 1, "stopped": 4}.get(result.get("state"), 0)
     elif command == "jobs":
-        result = jobs.list_jobs(data)
+        result = jobs.with_publishing(data, jobs.list_jobs(data))
     elif command == "status":
         result = jobs.get_job(data, args.job_id)
     elif command == "stop":

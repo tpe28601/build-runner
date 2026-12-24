@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 import warnings
 
-from build_runner import jobs
+from build_runner import jobs, workspaces
 from build_runner.paths import write_json
 
 
@@ -41,12 +41,12 @@ class DispatchTests(unittest.TestCase):
     def limit(self, value):
         write_json(self.data / "settings.json", {"maxConcurrentJobs": value})
 
-    def queue(self, folder, repo="repo", checkout=None):
+    def queue(self, folder, repo="repo", checkout=None, **extra):
         self.count += 1
         row = {"id": f"{self.count:032x}", "workspace": folder, "workspaceId": folder, "workspacePath": str(self.data / folder),
                "recipe": "sample", "state": "queued", "queuedAt": f"2026-12-24T00:00:00.{self.count:03}+00:00",
                "startedAt": None, "exitCode": None, "pid": None, "argv": [], "checkoutTarget": checkout,
-               "gitCommonDir": repo and str(self.data / repo / ".git")}
+               "gitCommonDir": repo and str(self.data / repo / ".git"), **extra}
         jobs.save(self.data, row)
         jobs.dispatch(self.data)
         return row["id"]
@@ -73,7 +73,7 @@ class DispatchTests(unittest.TestCase):
     def test_independent_builds_still_run_together(self):
         self.limit(0)
         rows = [self.queue("Pkg1"), self.queue("Pkg2"), self.queue("Other", repo="other", checkout="x"),
-                self.queue("Third", repo="third", checkout="x"), self.queue("Plain", repo=None)]
+                self.queue("Third", repo="third", checkout="x"), self.queue("Plain", repo=None, gitUnknown=False)]
         self.assertEqual(self.states(*rows), ["running"] * 5)
 
     def test_switch_waits_for_a_submodule_of_the_same_repo(self):
@@ -83,6 +83,23 @@ class DispatchTests(unittest.TestCase):
         row = jobs.get_job(self.data, rows[1])
         self.assertTrue(row["gitCommonDir"].startswith(str(self.data / "repo" / ".git")))
         self.assertEqual(self.states(*rows), ["running", "queued"])
+
+    def test_switch_and_a_job_whose_repo_is_unknown_do_not_overlap(self):
+        self.limit(0)
+        for extra in ({"gitUnknown": True}, {}):   # {}: written by an earlier version
+            for first, second in ((dict(checkout="x"), dict(repo=None, **extra)), (dict(repo=None, **extra), dict(checkout="x")),
+                                  (dict(repo=None, checkout="x", **extra), dict())):
+                with self.subTest(first=first, second=second):
+                    rows = [self.queue("One", **first), self.queue("Two", **second)]
+                    self.assertEqual(self.states(*rows), ["running", "queued"])
+                    before, row = (jobs.get_job(self.data, job_id) for job_id in rows)
+                    codes = [warning["code"] for warning in jobs.check_conflicts(self.data, row, rows=[before])]
+                    self.assertEqual(codes, ["QUEUE_REPO_UNKNOWN"])
+                    self.finish(rows[0])
+                    self.assertEqual(self.states(rows[1]), ["running"])   # never held for good
+                    self.finish(rows[1])
+        # Without a switch nothing has to wait.
+        self.assertEqual(self.states(self.queue("One", repo=None, gitUnknown=True), self.queue("Two")), ["running"] * 2)
 
     def test_similar_repo_names_are_not_the_same_repo(self):
         self.limit(0)
@@ -181,6 +198,37 @@ class SharedTreeTests(unittest.TestCase):
             time.sleep(0.02)
         switcher = start(places[0], "quick", target)
         self.assertEqual(jobs.get_job(data, switcher)["state"], "queued")
+        release.touch()
+        self.assertEqual([jobs.wait(data, each)["state"] for each in (reader, switcher)], ["success", "success"])
+        self.assertEqual(seen(reader), ["base", "base"])
+
+        # Git did not answer in time which repository a folder belongs to: ask again, or wait.
+        real = workspaces.git
+
+        def slow(times):
+            def ask(path, *args, **options):
+                if "--git-common-dir" in args and times:
+                    times.pop()
+                    return None
+                return real(path, *args, **options)
+            return mock.patch.object(workspaces, "git", ask)
+        for failures, unknown in ((1, False), (9, True)):
+            with self.subTest(failures=failures), slow([1] * failures):
+                state = workspaces.git_state(repo / "Pkg1", include_dirty=False, patient=True)
+                self.assertEqual((state["gitUnknown"], bool(state["gitCommonDir"])), (unknown, not unknown))
+        self.assertIs(workspaces.git_state(root, include_dirty=False)["gitUnknown"], False)   # simply not a repository
+        git("switch", "-q", "base")
+        reading.unlink()
+        release.unlink()
+        with slow([1] * 9):
+            reader = start(places[1], "read")
+        deadline = time.monotonic() + 20
+        while not reading.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertIs(jobs.get_job(data, reader)["gitUnknown"], False)   # the runner found out
+        with slow([1] * 9):
+            switcher = start(places[0], "quick", target)
+        self.assertEqual((jobs.get_job(data, switcher)["state"], jobs.get_job(data, switcher)["gitUnknown"]), ("queued", True))
         release.touch()
         self.assertEqual([jobs.wait(data, each)["state"] for each in (reader, switcher)], ["success", "success"])
         self.assertEqual(seen(reader), ["base", "base"])
