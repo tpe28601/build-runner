@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -182,6 +183,122 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual((entry["path"], entry["size"], entry["sha256"], entry["fresh"]),
                          ("Build/BIOS.rom", 4, hashlib.sha256(b"SAME").hexdigest(), True))
         self.assertEqual(manifest["delivered"], row["artifacts"])
+
+    def test_same_content_as_before_is_delivered_but_pointed_out(self):
+        self.rom.write_bytes(b"OLD")
+        os.utime(self.rom, (time.time() - 3600,) * 2)
+        row = self.build(f"import os; os.utime(r'{self.rom}', None)")   # only the time changes
+        self.assertEqual(row["state"], "success")
+        self.assertIn("完全相同", row["artifactWarnings"][0])
+        [entry] = read_json(jobs.job_dir(self.data, row["id"]) / "manifest.json")["files"]
+        self.assertIs(entry["sameAsBefore"], True)
+        row = self.build(self.write_rom(b"NEW"))
+        self.assertNotIn("artifactWarnings", row)
+        [entry] = read_json(jobs.job_dir(self.data, row["id"]) / "manifest.json")["files"]
+        self.assertIs(entry["sameAsBefore"], False)
+
+    def collected(self, *, age, action):
+        """What a required rule collects when *action* runs as the step on a file *age* seconds old."""
+        old = self.repo / "Build" / "kept.bin"
+        old.write_bytes(b"OLD")
+        os.utime(old, (time.time() - age,) * 2)
+        folder = self.data / "jobs" / ("a" * 32)
+        folder.mkdir(parents=True, exist_ok=True)
+        config = artifacts.normalize(rules({"required": True}))
+        plan = {"workspacePath": str(self.repo), "artifactRules": config}
+        begun = delivery.begin(folder, plan, {"id": "a" * 32})
+        action(old)
+        files, problems, _ = delivery.collect(folder, plan, delivery.context_of(plan, {"id": "a" * 32}), begun)
+        self.rom.unlink(missing_ok=True)
+        return [entry["path"] for entry in files], bool(problems)
+
+    def test_copy_that_keeps_a_recent_time_is_not_new(self):
+        for age in (0.05, 0.5, 1.9, 10):
+            with self.subTest(age=age):
+                self.assertEqual(self.collected(age=age, action=lambda old: shutil.copy2(old, self.rom)), ([], True))
+        self.assertEqual(self.collected(age=0.5, action=lambda old: self.rom.write_bytes(b"NEW")), (["Build/BIOS.rom"], False))
+        self.assertEqual([path.name for path in self.repo.glob(".build-runner-*")], [])
+
+    def test_optional_old_file_cannot_become_required_later(self):
+        self.rule({"required": False}, name="loose")
+        self.rom.write_bytes(b"OLD")
+        os.utime(self.rom, (time.time() + 3600,) * 2)   # looks newer than the build
+        row = self.build(artifacts="loose")
+        self.assertIn("BIOS.rom", row["artifactWarnings"][0])
+        with self.assertRaises(ToolError):
+            self.package(row["id"], preview_only=True)
+        self.assertEqual(len(self.package(row["id"], preview_only=True, name="loose")["files"]), 1)
+        new = self.build(self.write_rom(b"NEW"), artifacts="loose")
+        self.assertEqual(len(self.package(new["id"], preview_only=True)["files"]), 1)
+
+    def test_snapshot_without_that_proof_cannot_become_required(self):
+        row = self.build(self.write_rom(b"NEW"))
+        path = jobs.job_dir(self.data, row["id"]) / "manifest.json"
+        write_json(path, {**read_json(path), "version": 1})
+        with self.assertRaises(ToolError):
+            self.package(row["id"], preview_only=True)
+
+    def switching_step(self):
+        self.git("switch", "-q", "target")
+        self.git("commit", "-q", "--allow-empty", "-m", "newer")
+        self.git("switch", "-q", "base")
+        return (f"import subprocess; subprocess.check_call(['git', '-C', r'{self.repo}', 'switch', '-q', 'target']); "
+                + self.write_rom(b"NEW"))
+
+    def test_source_that_changes_during_the_build_is_not_delivered(self):
+        step = self.switching_step()
+        row = self.build(step)
+        self.assertEqual((row["state"], row["artifacts"], self.delivered()), ("failed", [], []))
+        self.assertIn(self.git("rev-parse", "--short=7", "target"), row["message"])
+        self.git("switch", "-q", "base")
+        self.rule({"required": False})
+        row = self.build(step)
+        self.assertEqual(row["state"], "success")
+        self.assertIn("版本", " ".join(row["artifactWarnings"]))
+        manifest = read_json(jobs.job_dir(self.data, row["id"]) / "manifest.json")
+        self.assertEqual((manifest["source"]["commit"], manifest["sourceAtDelivery"]["commit"]),
+                         (self.git("rev-parse", "base"), self.git("rev-parse", "target")))
+
+    def test_source_that_cannot_be_read_afterwards_is_pointed_out(self):
+        begun = {"source": {"commit": "a" * 40, "submodules": []}}
+        for after, stops in (({"commit": None, "submodules": None}, False), ({"commit": "a" * 40, "submodules": []}, None),
+                             ({"commit": "b" * 40, "submodules": []}, True)):
+            with self.subTest(after=after):
+                found = delivery.source_change(begun["source"], after)
+                self.assertEqual(found and found[0], stops)
+
+    def test_changed_submodules(self):
+        def state(commit, matches):
+            return {"commit": "a" * 40, "submodules": [{"path": "sub", "commit": commit, "matches": matches}]}
+        # A step that updates the submodule to the recorded version is normal; any other version is not.
+        self.assertIs(delivery.source_change(state("1" * 40, False), state("2" * 40, True))[0], False)
+        self.assertIs(delivery.source_change(state("1" * 40, True), state("2" * 40, False))[0], True)
+        self.assertIsNone(delivery.source_change(state("1" * 40, False), state("1" * 40, False)))
+
+    def test_required_delivery_needs_its_manifest(self):
+        blocked = (f"import pathlib; [(folder / 'manifest.json').mkdir() for folder in pathlib.Path(r'{self.data / 'jobs'}').iterdir()"
+                   " if (folder / 'steps.started').exists()]; ")
+        row = self.build(blocked + self.write_rom(b"NEW"))
+        self.assertEqual((row["state"], row["artifacts"], self.delivered()), ("failed", [], []))
+        self.assertNotIn("artifactSnapshot", row)
+
+    def test_failure_to_finish_the_manifest_takes_the_files_back(self):
+        real, calls = delivery.write_json, []
+
+        def write(path, value):
+            calls.append(path)
+            if len(calls) == 2:
+                raise PermissionError("locked")
+            real(path, value)
+        folder = self.data / "jobs" / ("b" * 32)
+        folder.mkdir(parents=True)
+        plan = {"workspacePath": str(self.repo), "artifactRules": artifacts.normalize(rules({"required": True}))}
+        row = {"id": "b" * 32, "argv": [], "branch": "base"}
+        begun = delivery.begin(folder, plan, row)
+        self.rom.write_bytes(b"NEW")
+        with mock.patch.object(delivery, "write_json", write):
+            self.assertIn("locked", delivery.deliver(folder, plan, row, begun))
+        self.assertEqual((row["artifacts"], self.delivered()), ([], []))
 
     def test_required_rule_leaves_old_files_out_of_the_package(self):
         (self.repo / "Build" / "LAST_WEEK.rom").write_bytes(b"OLD")

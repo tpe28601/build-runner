@@ -197,7 +197,7 @@ function artifactSummary(row) {
   if (!files.length && !errors.length && !notes.length) return null;
   const detail = element("details", "artifact-summary");
   detail.append(element("summary", "", "產出物 " + files.length + " 個" + (errors.length ? " · 失敗 " + errors.length + " 筆" : "") +
-    (notes.length ? " · 有舊檔" : "")));
+    (notes.length ? " · 請看說明" : "")));
   const list = element("ul", "artifact-results");
   for (const file of files) list.append(element("li", "tb-mono", file));
   for (const error of errors) list.append(element("li", "preview-warning", error.message));

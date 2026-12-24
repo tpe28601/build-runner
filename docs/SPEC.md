@@ -140,9 +140,9 @@ Dev-Toolbox 第四個工具：管理多個程式碼資料夾、用可自訂的�
 - 每條規則：挑檔（glob）→ 排除 → 改名 → 複製到目的地 → 可選壓縮。可多條規則，不同檔案放不同地方。
 - `root`（預設 `workspace`）決定 glob 與相對 `dest` 的錨點：`workspace`＝Workspace 資料夾；`repo`＝Git 工作樹頂層（`git rev-parse --show-toplevel`），用於「Workspace 是平台資料夾、Build 產出在 repo 根 `Build\`」的 OEM 平台佈局；Workspace 不在 checkout 內時該規則報錯。glob 仍不得含 `..`、盤符或絕對路徑（不得再逃出錨點）；`dest` 可絕對路徑，相對時落在錨點下。plan 檔逐筆記 `base`，舊 plan 無 `base` 時視為 workspace。
 - 內建 BIOS ROM 打包規則（`@builtin:bios-rom-package`）即用 `root: "repo"`。
-- `required`（預設 `false`，內建規則為 `true`）：步驟開始前先記下符合規則的舊檔（大小、修改時間、檔案編號），步驟結束後只收「與基準不同，而且在步驟開始後寫入」的檔案。以保留舊時間的方式複製來的檔案無法證明是新的，會當成舊檔。沒有可收的檔案、任何一個檔案或 ZIP 無法交付時，收回這次已交付的檔案，Job 為 `failed`，`exitCode` 仍是步驟的 0，原因寫在 `message` 與 `artifactErrors`。非必要規則維持選用，舊檔照收並列在 `artifactWarnings`。
-- 收檔流程：選到的檔案先以 SHA-256 為名複製到 `jobs\<jobId>\outputs\`，再從這份複製到目的地並核對雜湊；ZIP 寫完重新開啟檢查後才改成正式檔名。完成後寫 `jobs\<jobId>\manifest.json`（Job、來源 commit／分支／detached／dirty／子模組、遮蔽密碼與 token 後的步驟指令、檔案清單、交付位置），status 帶 `artifactSnapshot: true`。dirty 為 `null` 代表無法確認。
-- 指定來源 Job 的預覽只讀該 Job 的 `outputs`；沒有時回 409 `ARTIFACT_SNAPSHOT_MISSING`。預覽記錄每個檔案的 SHA-256，執行時內容不同就整批不複製。
+- `required`（預設 `false`，內建規則為 `true`）：步驟開始前先記下符合規則的舊檔（大小、修改時間、檔案編號），步驟結束後只收「與基準不同，而且在步驟開始後寫入」的檔案。開始時間取自產出物所在磁碟（在資料來源根目錄建立一個暫存檔再刪除），沒有容差；建不了時退回資料夾時間減 2 秒。以保留舊時間的方式複製來的檔案無法證明是新的，會當成舊檔。寫入時間更新、內容卻與基準相同時照樣交付，清單記 `sameAsBefore: true` 並列入 `artifactWarnings`（重建結果相同與只改時間無法區分）。交付時再讀一次來源版本：commit 改變，或子模組變成非記錄版本時不交付；讀不到則只警告。沒有可收的檔案、任何一個檔案或 ZIP 無法交付時，收回這次已交付的檔案，Job 為 `failed`，`exitCode` 仍是步驟的 0，原因寫在 `message` 與 `artifactErrors`。非必要規則維持選用，舊檔照收並列在 `artifactWarnings`。
+- 收檔流程：選到的檔案先以 SHA-256 為名複製到 `jobs\<jobId>\outputs\`，再從這份複製到目的地並核對雜湊；ZIP 寫完重新開啟檢查後才改成正式檔名。完成後寫 `jobs\<jobId>\manifest.json`（Job、來源 commit／分支／detached／dirty／子模組、遮蔽密碼與 token 後的步驟指令、檔案清單、交付位置；`source` 是步驟開始前、`sourceAtDelivery` 是交付時）。清單先寫好才交付，必要規則寫不進去就不交付，status 帶 `artifactSnapshot: true`。dirty 為 `null` 代表無法確認。
+- 指定來源 Job 的預覽只讀該 Job 的 `outputs`；沒有時回 409 `ARTIFACT_SNAPSHOT_MISSING`。`version` 1 的清單不能用在必要規則。預覽記錄每個檔案的 SHA-256，執行時內容不同就整批不複製。
 - 變數：`{workspace} {name} {ext} {branch} {commit7} {date} {time} {jobId} {recipe}`，以及參數值 `{param.plat}`。
 - 介面上可「預覽」：列出會被挑到的檔案和改名後的結果，確認後才執行。
 - 目的地已有同名檔時：預設加序號，不覆蓋。

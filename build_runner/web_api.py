@@ -711,7 +711,7 @@ class Api:
             if saved is None:
                 raise HttpError(409, "ARTIFACT_SNAPSHOT_MISSING",
                                 "這個 Job 沒有保存產出物，無法確認檔案屬於它。請改選「不指定 Job」，用目前工作區的檔案。")
-            sources = delivery.saved_sources(folder, saved["files"])
+            sources = delivery.saved_sources(folder, saved["files"], saved.get("version", 1))
         plan = artifacts.preview(workspace["path"], config, context, sources)
         with self.mutations:
             while len(self.artifact_previews) >= 20:
