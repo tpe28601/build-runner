@@ -348,16 +348,6 @@ def main(argv=None):
         for file, _ in set(STATIC_FILES.values()):
             if not (ROOT / "ui" / file).is_file():
                 raise ToolError("ASSET_MISSING", f"缺少介面檔案 {file}。", 1)
-        try:
-            with jobs.lock(data):
-                submissions.settle(data)   # recorded jobs are not orphans
-                jobs.sweep_orphans(data)
-        except (ToolError, OSError):
-            pass  # Orphan cleanup is best effort and must never block startup.
-        try:
-            jobs.resume(data)
-        except (ToolError, OSError):
-            pass  # The page's next refresh tries again.
         server = bind_server(args.port, manifest["web"]["defaultPort"])
     except (ToolError, OSError) as exc:
         print(str(exc), file=sys.stderr)
@@ -366,9 +356,20 @@ def main(argv=None):
         server.managed = bool(args.parent_pid)
         server.hub_origins = loopback_origins(hub_port)
         server.api = Api(data, manifest, server)
+        # Only a server that got its port may touch the queue: a failed start must not build.
+        try:
+            with jobs.lock(data):
+                submissions.settle(data)   # recorded jobs are not orphans
+                jobs.sweep_orphans(data)
+        except (ToolError, OSError):
+            pass  # Orphan cleanup is best effort and must never block startup.
         url = f"http://127.0.0.1:{server.server_port}"
         publish_listener(data, manifest, url, server.server_port)
         print(f"READY {url}", flush=True)
+        try:
+            jobs.resume(data)
+        except (ToolError, OSError):
+            pass  # The page's next refresh tries again.
         if args.parent_pid:
             threading.Thread(target=watch_parent, args=(server, args.parent_pid), daemon=True).start()
         if args.open_browser:

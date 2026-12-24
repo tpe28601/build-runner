@@ -4,11 +4,13 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -97,6 +99,35 @@ class WebTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 5, result.stderr)
         self.assertEqual(result.stdout, "")
+
+    @unittest.skipUnless(os.name == "nt", "Runs real Windows jobs")
+    def test_left_over_queue_starts_only_with_a_working_server(self):
+        data, built = self.root / "left over", self.root / "built.txt"
+        (data / "recipes").mkdir(parents=True)
+        (data / "recipes" / "one.json").write_text(json.dumps(
+            {"name": "one", "steps": [{"argv": ["cmd.exe", "/d", "/c", f"echo built>>{built.name}"]}]}))
+        with mock.patch.object(jobs, "dispatch"):
+            job = jobs.start(data, {"id": "ws", "name": "Sample", "path": str(self.root)}, "one")[0]["id"]
+        command = [sys.executable, str(ROOT / "build_runner" / "web.py"), "--data-dir", str(data), "--port"]
+        before = sorted(path.relative_to(data) for path in data.rglob("*"))
+        failed = subprocess.run([*command, str(self.port)], capture_output=True, timeout=10)
+        self.assertEqual(failed.returncode, 5)
+        time.sleep(1)
+        self.assertEqual((jobs.get_job(data, job)["state"], built.exists()), ("queued", False))
+        self.assertEqual(sorted(path.relative_to(data) for path in data.rglob("*")), before)
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        for _ in range(2):   # opening it again must not build again
+            server = subprocess.Popen([*command, str(port)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            try:
+                self.assertIn("READY", server.stdout.readline())
+                self.assertEqual(jobs.wait(data, job)["state"], "success")
+            finally:
+                server.kill()
+                server.wait()
+                server.stdout.close()
+        self.assertEqual(built.read_text().split(), ["built"])
 
     def test_folder_browser_lists_only_folders_and_keeps_relative_selection_inside_workspace(self):
         root = self.root / "Browse sample"
