@@ -316,7 +316,8 @@ async function controlJob(row, action) {
       openLog(result.id);
       const codes = new Set((warnings || []).map((warning) => warning.code));
       const note = codes.has("SHARED_GIT_DIR") ? "（警告：有 Workspaces 共用同一 Git repo。）"
-        : codes.has("QUEUE_SAME_WORKSPACE") ? "（同一資料夾已有 Job，新的會排在後面依序執行。）" : "";
+        : codes.has("QUEUE_SAME_WORKSPACE") ? "（同一資料夾已有 Job，新的會排在後面依序執行。）"
+        : codes.has("QUEUE_SHARED_CHECKOUT") ? "（同一個 Git repo 有 Job 要切換版本，會等它結束再執行。）" : "";
       announce("已建立重新建置的 Job。" + note);
     } else {
       announce(result.state === "stopped" ? "已停止 Job。" : "Job 已結束。");

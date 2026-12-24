@@ -539,7 +539,7 @@ class Api:
                 active = [row for row in rows if row["state"] in jobs.ACTIVE]
                 key = workspaces.path_key(path)
                 if any(workspaces.path_key(row["workspacePath"]) == key or
-                       (common and row["gitCommonDir"] == common) for row in active):
+                       jobs.same_repo(row, {"gitCommonDir": common}) for row in active):
                     raise ToolError("JOB_BUSY", "此 Git repo 有執行中或排隊的 build。")
             if action == "pull":
                 workspaces.git(path, "pull", "--ff-only", required=True, timeout=120)

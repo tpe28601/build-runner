@@ -199,20 +199,41 @@ def request_enter(data, job_id):
     (job_dir(data, job_id) / "enter.request").write_text(now(), encoding="utf-8")
 
 
-def check_conflicts(data, path, common, *, rows=None):
+def same_repo(first, second):
+    """Whether two jobs use one Git repository. A submodule's Git folder lies inside its parent's."""
+    folders = [row.get("gitCommonDir") for row in (first, second)]
+    if not all(folders):
+        return False
+    one, two = (Path(workspaces.path_key(folder)) for folder in folders)
+    return one == two or one in two.parents or two in one.parents
+
+
+def waits_for(row, other):
+    """Why these two jobs may not run at the same time, or None. The order does not matter."""
+    if workspaces.path_key(row["workspacePath"]) == workspaces.path_key(other["workspacePath"]):
+        return "QUEUE_SAME_WORKSPACE"
+    # Switching rewrites the files a build in the same repository is reading.
+    if (row.get("checkoutTarget") or other.get("checkoutTarget")) and same_repo(row, other):
+        return "QUEUE_SHARED_CHECKOUT"
+    return None
+
+
+CONFLICT_MESSAGES = {
+    "QUEUE_SAME_WORKSPACE": "Same workspace; runs after the current jobs.",
+    "QUEUE_SHARED_CHECKOUT": "One of the jobs switches the version of the shared Git repository; runs after the current jobs.",
+    "SHARED_GIT_DIR": "Workspaces share a Git repository.",
+}
+
+
+def check_conflicts(data, job, *, rows=None):
+    """Warnings about active jobs the given job (a status row or preview) waits for or shares a repository with."""
     warnings = []
-    key = workspaces.path_key(path)
     for row in list_jobs(data) if rows is None else rows:
         if row["state"] not in ACTIVE:
             continue
-        if workspaces.path_key(row["workspacePath"]) == key:
-            # Same folder: builds never overlap. The dispatcher runs same-folder
-            # jobs one at a time in queue order, so this job simply lines up
-            # behind the active ones instead of being rejected.
-            warnings.append({"code": "QUEUE_SAME_WORKSPACE", "message": "Same workspace; runs after the current jobs.",
-                             "jobId": row["id"]})
-        elif common and row.get("gitCommonDir") == common:
-            warnings.append({"code": "SHARED_GIT_DIR", "message": "Workspaces share a Git repository.", "jobId": row["id"]})
+        code = waits_for(job, row) or ("SHARED_GIT_DIR" if same_repo(job, row) else None)
+        if code:
+            warnings.append({"code": code, "message": CONFLICT_MESSAGES[code], "jobId": row["id"]})
     return warnings
 
 
@@ -369,7 +390,7 @@ def start_many(data, workspace_rows, recipe_name, preset=None, *, dry_run=False,
             raise ToolError("JOB_BUSY", "Git 操作進行中，請等它完成後再試。", 1)
         warnings = []
         for preview, plan in plans:
-            for warning in check_conflicts(data, preview["workspacePath"], preview["gitCommonDir"], rows=rows):
+            for warning in check_conflicts(data, preview, rows=rows):
                 # A 30-target batch pairs every plan with every earlier job, so
                 # the same (code, jobId) would repeat 30 times: report each pair
                 # once to keep the preview readable.
@@ -410,21 +431,16 @@ def dispatch(data, *, breakaway=False):
     if breakaway:
         flags |= subprocess.CREATE_BREAKAWAY_FROM_JOB
     running = sum(row["state"] == "running" for row in rows)
-    running_rows = [row for row in rows if row["state"] == "running"]
+    ahead = [row for row in rows if row["state"] == "running"]
     for row in rows:
         if maximum and running >= maximum:
             break
         if row["state"] != "queued":
             continue
-        if any(workspaces.path_key(active["workspacePath"]) == workspaces.path_key(row["workspacePath"])
-               for active in running_rows):
-            # Same folder: one build at a time, in queue order, even when the
-            # concurrency limit would allow more.
-            continue
-        if row.get("checkoutTarget") and row.get("gitCommonDir") and any(
-                active.get("gitCommonDir") == row["gitCommonDir"] for active in running_rows):
-            # A checkout rewrites the working tree: also never overlap a job
-            # running in another worktree of the same repo.
+        if any(waits_for(row, other) for other in ahead):
+            # A waiting job also holds back the later ones it conflicts with,
+            # so a steady stream of builds cannot keep a switch waiting for ever.
+            ahead.append(row)
             continue
         try:
             child = subprocess.Popen(
@@ -448,7 +464,7 @@ def dispatch(data, *, breakaway=False):
             child.wait()
             raise
         running += 1
-        running_rows.append(row)
+        ahead.append(row)
 
 
 def recorded_result(data, job_id):
@@ -629,7 +645,7 @@ def restart(data, job_id, *, checkout_token=None):
         # A restart re-runs the saved plan, checkout target included; the
         # dispatch serialiser must see the replacement as a checkout job.
         plan = read_json(job_dir(data, replacement_id or job_id) / "plan.json")
-        warnings = check_conflicts(data, original["workspacePath"], git_common, rows=peers)
+        warnings = check_conflicts(data, {**original, "gitCommonDir": git_common}, rows=peers)
 
         if not replacement_id:
             if not isinstance(plan, dict) or not plan.get("steps"):
