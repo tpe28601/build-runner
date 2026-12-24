@@ -116,6 +116,11 @@ class BuildRunnerTests(unittest.TestCase):
         self.write(self.data / "artifacts" / "rom.json", {"name": "rom", "rules": [
             {"select": ["*.rom"], "dest": "out", "zip": {"enabled": True, "file": "rom.zip"}}]})
         done = {"argv": [sys.executable, "-c", "print('- Done -')"]}
+        chinese = {"argv": [sys.executable, "-c", "import sys; sys.stdout.buffer.write("
+                            "'測試\\n\\x1b[31m- Failed -\\x1b[0m\\n'.encode('cp950') + b'Info\\n' * 550)"]}
+        self.write(self.data / "recipes" / "rom.json", {"name": "rom", "artifacts": "rom", "steps": [chinese, done]})
+        status = self.cli("run", "--workspace", "PlatformA", "--recipe", "rom", "--wait", code=1)["result"]
+        self.assertEqual((status["state"], (self.folders["PlatformA"] / "out").exists()), ("failed", False))
         for output in ("\x1b[01mtest.c:1:23:\x1b[m\x1b[K \x1b[01;31m\x1b[Kerror: \x1b[m\x1b[Kundeclared",
                        "- Failed -\n" + "Info\n" * 201):
             with self.subTest(output=output[:20]):

@@ -124,6 +124,39 @@ class ColorAndLengthTests(unittest.TestCase):
         self.assertEqual(report["result"], "success")
         self.assertIsNone(logtools.build_error(report))
 
+    def mixed(self, *parts):
+        """A log as the runner makes it: its own notes are UTF-8, each step writes what it likes."""
+        path = self.path
+        path.write_bytes(b"".join(part if isinstance(part, bytes) else part.encode("utf-8") for part in parts))
+        return logtools.triage(path), list(logtools.iter_lines(path))
+
+    def test_cp950_output_does_not_hide_the_step_headers(self):
+        header = [STEP.format(number) for number in (1, 2)]
+        failure = "\x1b[31m- Failed -\x1b[0m\n"
+        for name, first in {
+            "early": "測試\n" + failure + "Info\n" * 550,
+            "beyond 64 KiB": "x" * 70000 + "\n測試\n" + failure,
+            "no final newline": failure + "測試 完成",
+        }.items():
+            for encoding in ("cp950", "utf-8"):
+                with self.subTest(name, encoding=encoding):
+                    report, lines = self.mixed(header[0], first.encode(encoding), header[1], "- Done -\n")
+                    self.assertEqual((report["result"], logtools.build_error(report)["kind"]), ("failed", "result"))
+                    self.assertTrue(any("測試" in line for line in lines))
+                    self.assertEqual(sum("第 2／2 步" in line for line in lines), 1)
+
+    def test_retry_inside_a_cp950_step_still_counts_its_last_result(self):
+        report, _ = self.mixed(STEP.format(1), "重試\n- Failed -\n- Done -\n".encode("cp950"), STEP.format(2), "ok\n")
+        self.assertEqual(report["result"], "success")
+
+    def test_only_a_whole_line_is_a_result(self):
+        for text in ("- Failed - 0 tests", "- Failed -: none", "- Done - 3 of 4"):
+            with self.subTest(text):
+                self.assertEqual(self.write(STEP.format(1) + text + "\n" + "Info\n" * 550)["result"], "unknown")
+        for text in ("- Failed -", "  - failed -  ", "\x1b[31m- Failed -\x1b[0m", "50%\r- Failed -\r"):
+            with self.subTest(text):
+                self.assertEqual(self.write(STEP.format(1) + text + "\n" + STEP.format(2) + "- Done -\n")["result"], "failed")
+
     def test_ordinary_words_are_not_a_failure(self):
         for text in ("0 errors\n- Done -\n", "retry after failed download\n", "\x1b[33mERROR: optional key skipped\x1b[0m\n"):
             with self.subTest(text=text):

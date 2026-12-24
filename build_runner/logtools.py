@@ -124,6 +124,17 @@ def tail(path, count, *, final=True):
     return {"text": text, "nextOffset": size - pending, "startLine": start_line}
 
 
+NOTE = "[Build Runner] ".encode()
+
+
+def decode_line(raw, encoding):
+    """One log line. The runner writes its own notes as UTF-8, also into a log that is otherwise CP950."""
+    at = raw.find(NOTE)
+    if at < 0:
+        return raw.decode(encoding, errors="replace")
+    return raw[:at].decode(encoding, errors="replace") + raw[at:].decode("utf-8", errors="replace")
+
+
 def iter_lines(path):
     try:
         stream = path.open("rb")
@@ -140,8 +151,12 @@ def iter_lines(path):
             return
         stream.seek(bom)
         for raw in stream:
-            line_encoding = encoding if bom or encoding == "cp950" else encoding_for(raw, final=True)[0]
-            yield raw.decode(line_encoding, errors="replace").rstrip("\r\n")
+            if bom:
+                line = raw.decode(encoding, errors="replace")
+            else:
+                own = raw.partition(NOTE)[0]   # what the step wrote decides, not the note after it
+                line = decode_line(raw, encoding if encoding == "cp950" else encoding_for(own, final=True)[0])
+            yield line.rstrip("\r\n")
 
 
 # Terminal control codes: colours and other CSI, titles (OSC), character sets and single-letter codes.
@@ -174,8 +189,9 @@ IGNORE = re.compile(
     r"MaxErrors|error_count|ASSERT_EFI_ERROR|EFI_ERROR\(|DEBUG_ERROR|\bErrorStatus|Error(Handler|Log|Info)",
     re.I,
 )
-RESULT_FAIL = re.compile(r"^\s*-\s*Failed\s*-", re.I)
-RESULT_DONE = re.compile(r"^\s*-\s*Done\s*-", re.I)
+# The whole line: "- Failed - 0 tests" is a summary, not a result.
+RESULT_FAIL = re.compile(r"\s*-\s*Failed\s*-\s*", re.I)
+RESULT_DONE = re.compile(r"\s*-\s*Done\s*-\s*", re.I)
 STEP = re.compile(r"\[Build Runner\] ━━ 第 \d+／\d+ 步 · ")   # written by runner.run() before each step
 CASCADE = re.compile(r"\b(?:NMAKE\b.*\bU1077|error\s+7000)\b", re.I)
 WARNING = re.compile(r"\bwarning\b(?:\s+[A-Z]+\d+\b|\s*:)", re.I)
@@ -299,17 +315,17 @@ def _triage(path):
     marker = failed = None
     line_count = 0
     for line_count, line in enumerate(plain_lines(path), 1):
-        shown = line.rpartition("\r")[2]
-        if RESULT_FAIL.match(shown):
-            marker = ("failed", line_count)
-        elif RESULT_DONE.match(shown):
-            marker = ("success", line_count)
         step = STEP.search(line)
         if step:
-            if marker and marker[0] == "failed":
-                failed = failed or marker
-                marker = None
             line = line[:step.start()]   # output without a final newline ends up before the header
+        shown = line.rstrip("\r").rpartition("\r")[2]
+        if RESULT_FAIL.fullmatch(shown):
+            marker = ("failed", line_count)
+        elif RESULT_DONE.fullmatch(shown):
+            marker = ("success", line_count)
+        if step and marker and marker[0] == "failed":
+            failed = failed or marker
+            marker = None
         kind, location = classify(line)
         if not kind:
             continue
