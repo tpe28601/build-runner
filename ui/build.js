@@ -8,6 +8,7 @@ const BRANCH_KEY = "br.branchEnabled";
 const LAST_RECIPE_KEY = "br.lastRecipe";       // { workspaceId: recipeId }
 const LAST_WORKSPACES_KEY = "br.lastWorkspaces";
 const TWEAK_OPEN_KEY = "br.tweakOpen";
+const REQUEST_KEY = "br.pendingRequest";       // sessionStorage
 
 const build = {
   recipeId: "",
@@ -19,12 +20,9 @@ const build = {
   artOn: true,
   artRule: "",
   artDest: "",
-  checkKey: "",
-  checkWarnings: [],
-  checkError: "",
+  check: null,            // the check of the current content, see newCheck()
   checkTimer: 0,
-  checkSeq: 0,
-  confirmed: "",
+  request: null,          // { digest, id } of a submission whose answer has not arrived
 };
 
 function readJson(key, fallback) {
@@ -33,6 +31,12 @@ function readJson(key, fallback) {
   } catch {
     return fallback;
   }
+}
+
+try {
+  build.request = JSON.parse(sessionStorage.getItem(REQUEST_KEY));
+} catch {
+  // Nothing readable was kept.
 }
 
 function writeJson(key, value) {
@@ -489,43 +493,46 @@ function renderDock() {
 function scheduleCheck() {
   const body = buildBody();
   const key = JSON.stringify(body);
-  $("start-build").disabled = false;
-  if (key === build.checkKey) {
-    showCheck();
-    return;
-  }
-  build.checkKey = key;
-  build.checkWarnings = [];
-  build.checkoutToken = undefined;
-  build.checkError = "";
-  build.confirmed = "";
-  dockStatus("busy", "檢查中…");
+  if (build.check?.key !== key) build.check = newCheck(body, key);
+  showCheck();
+}
+
+// One check per content. Only its own answer finishes it, however often the page is
+// drawn meanwhile, and only that answer carries the token that a forced switch needs.
+function newCheck(body, key) {
   clearTimeout(build.checkTimer);
-  build.checkTimer = setTimeout(async () => {
-    const seq = ++build.checkSeq;
+  const check = { key, done: false, warnings: [], error: "", token: undefined, confirmed: false };
+  const ask = async () => {
     try {
       const { warnings, checkoutToken } = await api("/jobs/check", "POST", body);
-      if (seq !== build.checkSeq) return;
-      build.checkoutToken = checkoutToken;
-      build.checkWarnings = warnings || [];
+      check.warnings = warnings || [];
+      check.token = checkoutToken;
     } catch (error) {
-      if (seq !== build.checkSeq) return;
-      build.checkError = error.message;
+      check.error = error.message;
     }
-    showCheck();
-  }, 250);
+    check.done = true;
+    if (build.check === check) showCheck();
+  };
+  check.run = () => check.running ||= ask();
+  build.checkTimer = setTimeout(check.run, 250);
+  return check;
 }
 
 // Warnings other than "queues behind" need a second press, like before.
-const blockingWarnings = () => build.checkWarnings.filter((warning) => !warning.code.startsWith("QUEUE_"));
+const blockingWarnings = (check) => check.warnings.filter((warning) => !warning.code.startsWith("QUEUE_"));
 
 function showCheck() {
-  const blocking = blockingWarnings();
-  if (build.checkError) dockStatus("danger", build.checkError);
-  else if (build.checkWarnings.length) dockStatus("warn", [...new Set(build.checkWarnings.map(warningText))].join("；"));
+  const check = build.check;
+  $("start-build").disabled = !!check.error;
+  if (!check.done) {
+    dockStatus("busy", "檢查中…");
+    $("start-text").textContent = "開始 Build";
+    return;
+  }
+  if (check.error) dockStatus("danger", check.error);
+  else if (check.warnings.length) dockStatus("warn", [...new Set(check.warnings.map(warningText))].join("；"));
   else dockStatus("ok", "沒有衝突");
-  $("start-build").disabled = !!build.checkError;
-  $("start-text").textContent = blocking.length && build.confirmed !== build.checkKey ? "仍要開始" : "開始 Build";
+  $("start-text").textContent = blockingWarnings(check).length ? "仍要開始" : "開始 Build";
 }
 
 function renderBuildPage() {
@@ -553,50 +560,72 @@ async function loadBuildPage() {
   renderBuildPage();
 }
 
-listen($("start-build"), "click", async () => {
-  if (!selected.size) throw new Error("請先選要建哪一包。");
-  if (!build.recipeId) throw new Error("請選 Recipe。");
+// One ID per submission. It is kept until the answer arrives, also across a reload, so
+// pressing again after a lost answer finds the same Jobs instead of building twice.
+// Only a digest of the content is stored: parameters can hold sensitive values.
+async function pendingRequest(key) {
+  const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key)));
+  const digest = [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  if (build.request?.digest !== digest) build.request = { digest, id: crypto.randomUUID() };
+  storeRequest();
+  return build.request.id;
+}
+
+function storeRequest() {
+  try {
+    if (build.request) sessionStorage.setItem(REQUEST_KEY, JSON.stringify(build.request));
+    else sessionStorage.removeItem(REQUEST_KEY);
+  } catch {
+    // Without storage the ID still lasts as long as this page.
+  }
+}
+
+function settleRequest() {
+  build.request = null;
+  storeRequest();
+}
+
+async function submitBuild() {
   const body = buildBody();
   const key = JSON.stringify(body);
-  if (key !== build.checkKey || build.checkTimer && $("dock-status").textContent === "檢查中…") {
-    // Check synchronously when the debounced check has not answered yet.
-    build.checkKey = key;
-    clearTimeout(build.checkTimer);
-    try {
-      const { warnings, checkoutToken } = await api("/jobs/check", "POST", body);
-      build.checkWarnings = warnings || [];
-      build.checkoutToken = checkoutToken;
-      build.checkError = "";
-    } catch (error) {
-      build.checkError = error.message;
-      showCheck();
-      throw error;
-    }
-    showCheck();
+  if (build.check?.key !== key) build.check = newCheck(body, key);
+  const check = build.check;
+  const shown = check.done;
+  clearTimeout(build.checkTimer);
+  await check.run();
+  if (check.error) throw new Error(check.error);
+  if (build.check !== check || JSON.stringify(buildBody()) !== key) {
+    announce("內容剛才改過，請看過底部的檢查結果再按一次。", true);
+    return null;
   }
-  if (blockingWarnings().length && build.confirmed !== key) {
-    build.confirmed = key;
+  if (blockingWarnings(check).length && !(shown && check.confirmed)) {
+    check.confirmed = true;
     showCheck();
-    $("start-text").textContent = "仍要開始";
     announce("請確認底部的警告，再按一次「仍要開始」。", true);
-    return;
+    return null;
   }
-  // One ID per press. It is kept only while the outcome is unknown, so pressing
-  // again after a lost answer finds the same Jobs instead of building twice.
-  if (build.request?.key !== key) build.request = { key, id: crypto.randomUUID() };
-  let result, warnings;
+  const requestId = await pendingRequest(key);
   try {
-    ({ result, warnings } = await api("/jobs", "POST", { ...body, checkoutToken: build.checkoutToken, requestId: build.request.id }));
-    build.request = null;
+    const answer = await api("/jobs", "POST", { ...body, checkoutToken: check.token, requestId });
+    settleRequest();
+    return answer;
   } catch (error) {
-    if (error.status >= 400 && error.status < 500) build.request = null;
+    if (error.status >= 400 && error.status < 500) settleRequest();
     if (!error.status) throw new Error("沒有收到回應，不確定有沒有送出。直接再按一次就好，不會重複建置。");
     if (error.code === "CHECKOUT_CONFIRM_REQUIRED") {
-      build.checkKey = "";   // the files changed since the check: show them again and ask again
+      build.check = null;   // the files changed since the check: show them again and ask again
       scheduleCheck();
     }
     throw error;
   }
+}
+
+listen($("start-build"), "click", async () => {
+  if (!selected.size) throw new Error("請先選要建哪一包。");
+  if (!build.recipeId) throw new Error("請選 Recipe。");
+  const answer = await submitBuild();
+  if (!answer) return;
+  const { result, warnings } = answer;
   const lastMap = readJson(LAST_RECIPE_KEY, {});
   for (const id of selected) lastMap[id] = build.recipeId;
   writeJson(LAST_RECIPE_KEY, lastMap);
@@ -609,11 +638,11 @@ listen($("start-build"), "click", async () => {
     buildQueue = [];
     renderQueues();
   }
-  build.checkKey = "";
+  build.check = null;
   await syncJobs();
   openLog(result[0].id);
   const codes = new Set((warnings || []).map((warning) => warning.code));
-  announce(codes.has("REQUEST_REPLAYED") ? "上一次其實已經送出，沒有重複建立 Job。"
+  announce(codes.has("REQUEST_REPLAYED") ? "上一次其實已經送出，沒有重複建立 Job。要另外再建一次，請再按一次。"
     : "已建立 " + result.length + " 個 Job。" + (codes.has("DISPATCH_DELAYED") ? "暫時無法啟動，稍後會自動再試。" : ""));
 });
 
