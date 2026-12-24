@@ -1,5 +1,7 @@
 """Switching branches never drops local work that nobody agreed to drop."""
 
+import contextlib
+import errno
 import io
 import os
 from pathlib import Path
@@ -284,6 +286,33 @@ class SwitchTests(RepoCase):
                          ("", "target", "clean"))
         kept = [path.read_text() for path in (self.repo / ".git" / "build-runner-dropped").rglob("*") if path.name.isdigit()]
         self.assertIn("edit again", kept)
+
+    def other_drive(self):
+        """The worktree is on another drive than its Git folder: nothing can be renamed between them."""
+        def apart(real):
+            def move(source, target, *args, **kwargs):
+                if (checkout_guard.DROPPED in str(source)) != (checkout_guard.DROPPED in str(target)):
+                    raise OSError(errno.EXDEV, "different drive")
+                return real(source, target, *args, **kwargs)
+            return move
+        stack = contextlib.ExitStack()
+        for name in ("replace", "rename"):
+            stack.enter_context(mock.patch.object(os, name, apart(getattr(os, name))))
+        return stack
+
+    def test_worktree_on_another_drive(self):
+        self.write("flags.txt", "edit")
+        with self.other_drive():
+            self.switch(self.spec(force=True))
+        self.assertEqual((self.git("status", "--porcelain"), self.read("version.txt"), self.read("flags.txt")),
+                         ("", "target", "clean"))
+        self.git("switch", "-q", "base")
+        self.write("flags.txt", "edit")
+        before = self.git("status", "--porcelain")
+        with self.other_drive(), self.racing(lambda: self.write("version.txt", "typed just now")), self.assertRaises(ToolError):
+            self.switch(self.spec(force=True))
+        self.git("checkout", "-q", "--", "version.txt")
+        self.assertEqual((self.git("status", "--porcelain"), self.read("flags.txt")), (before, "edit"))
 
     def workspace_switch(self, **extra):
         write_json(self.root / "data" / "workspaces.json", [{"id": "ws", "name": "Sample", "path": str(self.repo)}])

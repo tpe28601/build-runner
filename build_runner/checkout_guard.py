@@ -1,6 +1,7 @@
 """Find local work that switching branches would destroy, and bind a forced switch to what was agreed."""
 
 from datetime import datetime
+import errno
 import hashlib
 import json
 import os
@@ -14,7 +15,7 @@ from .paths import ToolError, write_json
 GITLINK = "160000"
 TIMEOUT = 120
 RAW = ("--raw", "-z", "--no-renames", "--no-abbrev", "--ignore-submodules=all")
-DROPPED = "build-runner-dropped"   # in the Git folder: same drive, never tracked
+DROPPED = "build-runner-dropped"   # in the Git folder, so never tracked
 KEEP_DROPPED_SEC = 14 * 24 * 3600
 
 
@@ -304,7 +305,7 @@ def drop_and_switch(path, found, switch, note=lambda text: None):
             if here.is_dir() and not here.is_symlink():
                 remove_empty(here)
                 continue
-            os.replace(here, aside)
+            move_aside(here, aside)
             moved[name] = aside
             if mark(staged, aside) != agreed:
                 raise ToolError("CHECKOUT_CONFIRM_REQUIRED",
@@ -329,6 +330,43 @@ def drop_and_switch(path, found, switch, note=lambda text: None):
         note(f"丟棄的修改保留 {KEEP_DROPPED_SEC // 86400} 天：{store}（檔名對照在 files.json）")
 
 
+def other_drive(exc):
+    return exc.errno == errno.EXDEV or getattr(exc, "winerror", None) == 17   # ERROR_NOT_SAME_DEVICE
+
+
+def move_aside(here, aside):
+    """Take a file away in one step, so an editor cannot save into it in between."""
+    try:
+        os.replace(here, aside)
+    except OSError as exc:
+        if not other_drive(exc):
+            raise
+        near = here.with_name(f"{here.name}.{aside.parent.name}.tmp")   # a linked worktree can be on another drive
+        os.replace(here, near)
+        try:
+            shutil.move(near, aside)
+        except BaseException:
+            if near.exists() and not here.exists():
+                os.rename(near, here)
+            raise
+
+
+def move_back(aside, here):
+    """Never replaces a new file: on Windows a rename to an existing name fails."""
+    try:
+        os.rename(aside, here)
+    except OSError as exc:
+        if not other_drive(exc):
+            raise
+        near = here.with_name(f"{here.name}.{aside.parent.name}.tmp")
+        shutil.copy2(aside, near, follow_symlinks=False)
+        try:
+            os.rename(near, here)
+        finally:
+            near.unlink(missing_ok=True)
+        aside.unlink()
+
+
 def remove_empty(folder):
     """Remove a folder tree without files. Fails, and keeps the files, when one appeared."""
     for parent, _, _ in os.walk(folder, topdown=False):
@@ -341,7 +379,7 @@ def give_back(top, moved):
         here = top / name
         try:
             here.parent.mkdir(parents=True, exist_ok=True)
-            os.rename(aside, here)   # on Windows this fails instead of replacing a new file
+            move_back(aside, here)
         except OSError:
             left.append(name)
     return left
